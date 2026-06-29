@@ -2,6 +2,7 @@ package com.focuslock.videohub
 
 import android.app.Activity
 import android.content.Intent
+import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -39,15 +40,20 @@ class MainActivity : Activity() {
     private val dataExecutor = Executors.newSingleThreadExecutor()
     private val playbackExecutor = Executors.newSingleThreadExecutor()
     private val resourceExecutor = Executors.newFixedThreadPool(4)
+    private lateinit var prefs: SharedPreferences
     private lateinit var sidebar: LinearLayout
     private lateinit var grid: GridLayout
     private lateinit var status: TextView
     private lateinit var sectionTitle: TextView
     private var library: VideoLibrary = VideoLibrary(emptyList(), emptyList())
     private var selectedGroupKey: String = ALL_GROUP_KEY
+    private var lastRefreshMs: Long = 0L
+    private var appStartMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        appStartMs = System.currentTimeMillis()
         super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("videohub", MODE_PRIVATE)
         setContentView(createHomeView())
         loadVideoWall()
     }
@@ -134,30 +140,81 @@ class MainActivity : Activity() {
     }
 
     private fun loadVideoWall() {
+        val now = System.currentTimeMillis()
+        val dbFile = File(cacheDir, "video_library.db")
+        val hasCachedDb = dbFile.isFile && dbFile.length() > 0L
+        val cacheFresh = hasCachedDb && (now - lastRefreshMs) < DB_CACHE_TTL_MS &&
+            prefs.getLong(PREF_DB_CACHE_AT, 0L).let { it > 0L && now - it < DB_CACHE_TTL_MS }
+
+        // Fast path: open the cached DB immediately, show last known video wall, then refresh in background.
+        if (hasCachedDb) {
+            status.text = "正在读取本地缓存..."
+            dataExecutor.execute {
+                val cached = runCatching { buildVideoLibrary(readVideoItems(dbFile)) }
+                mainHandler.post {
+                    cached.onSuccess { loadedLibrary ->
+                        library = loadedLibrary
+                        selectedGroupKey = ALL_GROUP_KEY
+                        renderSidebar()
+                        renderSelectedGroup()
+                        status.text = if (loadedLibrary.items.isEmpty()) {
+                            "没有视频资源"
+                        } else {
+                            "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组" +
+                                " · 启动 ${(System.currentTimeMillis() - appStartMs) / 1000.0}s" +
+                                if (cacheFresh) "" else "（后台刷新中...）"
+                        }
+                        Log.i(TAG, "Startup to cached wall: ${System.currentTimeMillis() - appStartMs}ms")
+                    }
+                }
+            }
+            if (cacheFresh) return
+            // Background refresh; keep the cached wall visible.
+            dataExecutor.execute { refreshFromAList(background = true) }
+            return
+        }
+
         status.text = "正在同步 AList 元数据..."
         grid.removeAllViews()
-        dataExecutor.execute {
-            val result = runCatching {
-                val client = AListClient(AListConfig())
-                val dbFile = client.downloadVideoDatabase(File(cacheDir, "video_library.db"))
-                buildVideoLibrary(readVideoItems(dbFile))
-            }
-            mainHandler.post {
-                result.onSuccess { loadedLibrary ->
-                    library = loadedLibrary
-                    selectedGroupKey = ALL_GROUP_KEY
-                    renderSidebar()
-                    renderSelectedGroup()
-                    status.text = if (loadedLibrary.items.isEmpty()) {
-                        "没有视频资源"
-                    } else {
-                        "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组"
-                    }
-                }.onFailure { error ->
+        dataExecutor.execute { refreshFromAList(background = false) }
+    }
+
+    private fun refreshFromAList(background: Boolean) {
+        val result = runCatching {
+            val client = AListClient(AListConfig(), prefs)
+            val dbFile = File(cacheDir, "video_library.db")
+            client.downloadVideoDatabase(dbFile)
+            prefs.edit().putLong(PREF_DB_CACHE_AT, System.currentTimeMillis()).apply()
+            lastRefreshMs = System.currentTimeMillis()
+            buildVideoLibrary(readVideoItems(dbFile))
+        }
+        mainHandler.post {
+            result.onSuccess { loadedLibrary ->
+                library = loadedLibrary
+                selectedGroupKey = ALL_GROUP_KEY
+                renderSidebar()
+                renderSelectedGroup()
+                status.text = if (loadedLibrary.items.isEmpty()) {
+                    "没有视频资源"
+                } else {
+                    "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组" +
+                        " · 启动 ${(System.currentTimeMillis() - appStartMs) / 1000.0}s"
+                }
+                Log.i(TAG, "Startup to fresh wall: ${System.currentTimeMillis() - appStartMs}ms")
+            }.onFailure { error ->
+                if (!background) {
                     Log.e(TAG, "Failed to load video wall", error)
                     status.text = "AList 连接失败"
                     renderSidebar(emptyList())
                     renderMessage("无法加载视频墙", error.message.orEmpty())
+                } else if (library.items.isEmpty()) {
+                    Log.e(TAG, "Background refresh failed and no cache", error)
+                    status.text = "AList 连接失败"
+                    renderSidebar(emptyList())
+                    renderMessage("无法加载视频墙", error.message.orEmpty())
+                } else {
+                    Log.w(TAG, "Background refresh failed, keeping cached wall", error)
+                    status.text = "${library.items.size} 个视频资源 · ${library.groups.size - 1} 个分组（刷新失败，使用缓存）"
                 }
             }
         }
@@ -344,7 +401,7 @@ class MainActivity : Activity() {
         status.text = "正在申请播放直链..."
         playbackExecutor.execute {
             val result = runCatching {
-                val playbackUrl = AListClient(AListConfig()).playbackUrlFor(item.remotePath)
+                val playbackUrl = AListClient(AListConfig(), prefs).playbackUrlFor(item.remotePath)
                 cacheSubtitlesInBackground(item.subtitleResources)
                 PlaybackLaunch(
                     playbackUrl = playbackUrl,
@@ -622,7 +679,7 @@ class MainActivity : Activity() {
                 val resolvedUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
                     url
                 } else {
-                    AListClient(AListConfig()).resolveResourceUrl(url)
+                    AListClient(AListConfig(), prefs).resolveResourceUrl(url)
                 }
                 if (resolvedUrl.isBlank()) return@runCatching null
                 downloadUrlToFile(resolvedUrl, posterCache)
@@ -639,7 +696,7 @@ class MainActivity : Activity() {
 
     private fun cachedSubtitles(resources: List<String>): List<SubtitleFile> {
         if (resources.isEmpty()) return emptyList()
-        val client = AListClient(AListConfig())
+        val client = AListClient(AListConfig(), prefs)
         return resources.mapNotNull { resource ->
             runCatching {
                 val extension = resource.fileExtension().ifBlank { "srt" }
@@ -826,9 +883,13 @@ class MainActivity : Activity() {
         val password: String = BuildConfig.ALIST_PASSWORD,
     )
 
-    private class AListClient(private val config: AListConfig) {
+    private class AListClient(private val config: AListConfig, private val prefs: SharedPreferences? = null) {
         private var activeBaseUrl = config.baseUrls.first()
-        private var token = ""
+        private var token = prefs?.getString(PREF_ALIST_TOKEN, "").orEmpty()
+
+        init {
+            if (token.isNotBlank()) Log.d(TAG, "AList token restored from cache")
+        }
 
         fun downloadVideoDatabase(target: File): File {
             val errors = mutableListOf<String>()
@@ -844,7 +905,7 @@ class MainActivity : Activity() {
                     Log.w(TAG, "AList metadata load failed baseUrl=$activeBaseUrl", error)
                     errors += "$activeBaseUrl: ${error.message.orEmpty()}"
                 }
-                token = ""
+                clearToken()
             }
             throw IllegalStateException("AList metadata unavailable: ${errors.joinToString("; ")}")
         }
@@ -871,7 +932,7 @@ class MainActivity : Activity() {
                     }
                     errors += "$activeBaseUrl: ${error.message.orEmpty()}"
                 }
-                token = ""
+                clearToken()
             }
             throw IllegalStateException("AList resource unavailable: ${errors.joinToString("; ")}")
         }
@@ -892,8 +953,9 @@ class MainActivity : Activity() {
 
         private fun postJson(path: String, payload: JSONObject): JSONObject {
             val response = executePostJson(path, payload)
-            if (response.optInt("code") == 401 && token.isBlank() && login()) {
-                return executePostJson(path, payload)
+            if (response.optInt("code") == 401) {
+                clearToken()
+                if (login()) return executePostJson(path, payload)
             }
             return response
         }
@@ -901,8 +963,8 @@ class MainActivity : Activity() {
         private fun executePostJson(path: String, payload: JSONObject): JSONObject {
             val request = (URL(activeBaseUrl + path).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 4_000
-                readTimeout = 8_000
+                connectTimeout = 8_000
+                readTimeout = 15_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 if (token.isNotBlank()) setRequestProperty("Authorization", token)
@@ -912,7 +974,7 @@ class MainActivity : Activity() {
             val stream = if (code in 200..299) request.inputStream else request.errorStream
             val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code == 401 && token.isNotBlank()) {
-                token = ""
+                clearToken()
                 return postJson(path, payload)
             }
             if (code !in 200..299) throw IllegalStateException("HTTP $code $path")
@@ -929,7 +991,16 @@ class MainActivity : Activity() {
             )
             if (response.optInt("code") != 200) return false
             token = response.optJSONObject("data")?.optString("token").orEmpty()
+            if (token.isNotBlank()) {
+                prefs?.edit()?.putString(PREF_ALIST_TOKEN, token)?.apply()
+                Log.d(TAG, "AList token cached")
+            }
             return token.isNotBlank()
+        }
+
+        private fun clearToken() {
+            token = ""
+            prefs?.edit()?.remove(PREF_ALIST_TOKEN)?.apply()
         }
 
         private fun download(rawUrl: String, target: File) {
@@ -965,5 +1036,8 @@ class MainActivity : Activity() {
         private const val ALL_GROUP_KEY = "__all__"
         private const val GRID_COLUMNS = 4
         private const val UNCATEGORIZED_SERIES = "未归入剧集"
+        private const val DB_CACHE_TTL_MS = 10L * 60 * 1000
+        private const val PREF_DB_CACHE_AT = "db_cache_at_ms"
+        private const val PREF_ALIST_TOKEN = "alist_token"
     }
 }
