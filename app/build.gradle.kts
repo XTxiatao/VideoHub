@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+fun String.asBuildConfigString(): String =
+    "\"" + replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
 android {
     namespace = "com.focuslock.videohub"
     compileSdk = 35
@@ -13,6 +16,12 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "ALIST_USERNAME", (findProperty("ALIST_USERNAME") as? String).orEmpty().asBuildConfigString())
+        buildConfigField("String", "ALIST_PASSWORD", (findProperty("ALIST_PASSWORD") as? String).orEmpty().asBuildConfigString())
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {

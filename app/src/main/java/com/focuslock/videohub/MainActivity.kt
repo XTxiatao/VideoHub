@@ -109,7 +109,7 @@ class MainActivity : Activity() {
             val result = runCatching {
                 val client = AListClient(AListConfig())
                 val dbFile = client.downloadVideoDatabase(File(cacheDir, "video_library.db"))
-                readVideoItems(dbFile, client)
+                readVideoItems(dbFile)
             }
             mainHandler.post {
                 result.onSuccess { items ->
@@ -203,42 +203,96 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun readVideoItems(dbFile: File, client: AListClient): List<VideoItem> {
+    private fun readVideoItems(dbFile: File): List<VideoItem> {
         val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
         return db.use {
-            if (!it.hasTable("video_resources")) return@use emptyList()
-            val cursor = it.rawQuery(
-                """
-                SELECT title, uploader, source_title, collection_title, duration,
-                       thumbnail_url, thumbnail_url_candidates_json, assets_json,
-                       subtitles_json, subtitle_paths_json
-                FROM video_resources
-                ORDER BY last_played_at DESC, metadata_cached_at DESC, upload_date DESC
-                """.trimIndent(),
-                null
-            )
-            cursor.use {
-                buildList {
-                    while (cursor.moveToNext()) {
-                        val title = cursor.stringAt(0).ifBlank { "未命名视频" }
-                        val collection = cursor.stringAt(3)
-                            .ifBlank { cursor.stringAt(2) }
-                            .ifBlank { cursor.stringAt(1) }
-                        val duration = formatDuration(cursor.longAt(4))
-                        val hasSubtitle = cursor.stringAt(8).hasJsonItems() || cursor.stringAt(9).hasJsonItems()
-                        val subtitle = listOf(collection, duration, if (hasSubtitle) "字幕" else "")
-                            .filter { value -> value.isNotBlank() }
-                            .joinToString(" · ")
-                        val thumbnail = thumbnailResource(
+            when {
+                it.hasTable("video_resources") -> readVideoResources(it)
+                it.hasTable("videos") -> readVideos(it)
+                else -> emptyList()
+            }
+        }
+    }
+
+    private fun readVideoResources(db: SQLiteDatabase): List<VideoItem> {
+        val cursor = db.rawQuery(
+            """
+            SELECT title, uploader, source_title, collection_title, duration,
+                   thumbnail_url, thumbnail_url_candidates_json, assets_json,
+                   subtitles_json, subtitle_paths_json
+            FROM video_resources
+            ORDER BY last_played_at DESC, metadata_cached_at DESC, upload_date DESC
+            """.trimIndent(),
+            null
+        )
+        cursor.use {
+            return buildList {
+                while (cursor.moveToNext()) {
+                    val title = cursor.stringAt(0).ifBlank { "未命名视频" }
+                    val collection = cursor.stringAt(3)
+                        .ifBlank { cursor.stringAt(2) }
+                        .ifBlank { cursor.stringAt(1) }
+                    val hasSubtitle = cursor.stringAt(8).hasJsonItems() || cursor.stringAt(9).hasJsonItems()
+                    add(videoItem(
+                        title = title,
+                        collection = collection,
+                        durationSeconds = cursor.longAt(4),
+                        hasSubtitle = hasSubtitle,
+                        thumbnail = thumbnailResource(
                             primary = cursor.stringAt(5),
                             candidatesJson = cursor.stringAt(6),
                             assetsJson = cursor.stringAt(7),
-                        )?.let { client.resolveResourceUrl(it) }.orEmpty()
-                        add(VideoItem(title, subtitle, thumbnail))
-                    }
+                        ),
+                    ))
                 }
             }
         }
+    }
+
+    private fun readVideos(db: SQLiteDatabase): List<VideoItem> {
+        val cursor = db.rawQuery(
+            """
+            SELECT title, uploader, source_title, duration,
+                   thumbnail_url, thumbnail_candidates_json,
+                   subtitles_json, subtitle_candidates_json
+            FROM videos
+            WHERE deleted_at = ''
+            ORDER BY downloaded_at DESC, updated_at DESC, published_at DESC
+            """.trimIndent(),
+            null
+        )
+        cursor.use {
+            return buildList {
+                while (cursor.moveToNext()) {
+                    val collection = cursor.stringAt(2).ifBlank { cursor.stringAt(1) }
+                    val hasSubtitle = cursor.stringAt(6).hasJsonItems() || cursor.stringAt(7).hasJsonItems()
+                    add(videoItem(
+                        title = cursor.stringAt(0).ifBlank { "未命名视频" },
+                        collection = collection,
+                        durationSeconds = cursor.longAt(3),
+                        hasSubtitle = hasSubtitle,
+                        thumbnail = thumbnailResource(
+                            primary = cursor.stringAt(4),
+                            candidatesJson = cursor.stringAt(5),
+                            assetsJson = "",
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+
+    private fun videoItem(
+        title: String,
+        collection: String,
+        durationSeconds: Long,
+        hasSubtitle: Boolean,
+        thumbnail: String?,
+    ): VideoItem {
+        val subtitle = listOf(collection, formatDuration(durationSeconds), if (hasSubtitle) "字幕" else "")
+            .filter { value -> value.isNotBlank() }
+            .joinToString(" · ")
+        return VideoItem(title, subtitle, thumbnail.orEmpty())
     }
 
     private fun SQLiteDatabase.hasTable(name: String): Boolean {
@@ -284,7 +338,13 @@ class MainActivity : Activity() {
         if (url.isBlank()) return
         executor.execute {
             val bitmap = runCatching {
-                val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                val resolvedUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
+                    url
+                } else {
+                    AListClient(AListConfig()).resolveResourceUrl(url)
+                }
+                if (resolvedUrl.isBlank()) return@runCatching null
+                val connection = (URL(resolvedUrl).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 5_000
                     readTimeout = 7_000
                     requestMethod = "GET"
@@ -332,6 +392,8 @@ class MainActivity : Activity() {
         ),
         val rootPath: String = "/115/FocusLock",
         val videoDbRelativePath: String = "video/database/video_library.db",
+        val username: String = BuildConfig.ALIST_USERNAME,
+        val password: String = BuildConfig.ALIST_PASSWORD,
     )
 
     private class AListClient(private val config: AListConfig) {
@@ -375,6 +437,14 @@ class MainActivity : Activity() {
         }
 
         private fun postJson(path: String, payload: JSONObject): JSONObject {
+            val response = executePostJson(path, payload)
+            if (response.optInt("code") == 401 && token.isBlank() && login()) {
+                return executePostJson(path, payload)
+            }
+            return response
+        }
+
+        private fun executePostJson(path: String, payload: JSONObject): JSONObject {
             val request = (URL(activeBaseUrl + path).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 4_000
@@ -393,6 +463,19 @@ class MainActivity : Activity() {
             }
             if (code !in 200..299) throw IllegalStateException("HTTP $code $path")
             return JSONObject(body.ifBlank { "{}" })
+        }
+
+        private fun login(): Boolean {
+            if (config.username.isBlank() || config.password.isBlank()) return false
+            val response = executePostJson(
+                "/api/auth/login",
+                JSONObject()
+                    .put("username", config.username)
+                    .put("password", config.password),
+            )
+            if (response.optInt("code") != 200) return false
+            token = response.optJSONObject("data")?.optString("token").orEmpty()
+            return token.isNotBlank()
         }
 
         private fun download(rawUrl: String, target: File) {
