@@ -34,35 +34,75 @@ Planned integration points:
 ## Router-based TV debugging
 
 Future installation and debugging should go through the router, then use remote
-ADB from the router to operate the TV box. The expected workflow is:
+ADB from the router to operate the TV box. Passwordless SSH has been enabled for
+`root@192.168.8.1` using this machine's `~/.ssh/id_ed25519_agent_remote` key.
+
+Verified router state on 2026-06-29:
+
+- Router SSH: `root@192.168.8.1`
+- Router model/kernel: `GL-MT3000`, Linux `5.4.211`, `aarch64`
+- Router LAN: `br-lan 192.168.8.1/24`
+- Router WAN/uplink: `eth0 192.168.1.2/24`, default gateway `192.168.1.1`
+- Router ADB: `/usr/bin/adb`, Android Debug Bridge `1.0.32`
+- Router already has ADB keys under `/root/.android/`
+- Existing router TV helper script: `/root/tv_sleep.sh`
+
+`/root/tv_sleep.sh` currently targets `192.168.8.109:5555`, checks
+`dumpsys display` for `mScreenState=ON`, then sends a long power key press and
+enter key to sleep the TV.
+
+Verified TV target:
+
+- ADB serial: `192.168.8.109:5555`
+- Product: `Google TV Streamer`
+- Manufacturer: `Google`
+- Device: `kirkwood`
+- Android: `14`, SDK `34`
+- Display: physical `3840x2160`, override `1920x1080`
+- TV features: `android.hardware.type.television`,
+  `android.software.leanback`, `android.software.leanback_only`,
+  `android.software.live_tv`
+
+Other LAN observations:
+
+- DHCP lease `192.168.8.142` is named `65Q9L-Pro-TV`, but ADB did not connect
+  during the 2026-06-29 test.
+- DHCP lease `192.168.8.118` is named `tg7100c`; ADB did not connect during the
+  same test.
+
+The verified workflow is:
 
 ```bash
 # 1. Build the debug APK locally.
 ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk ./gradlew :app:assembleDebug
 
-# 2. Copy the APK to the router once router SSH is available.
-scp app/build/outputs/apk/debug/app-debug.apk <router-user>@<router-ip>:/tmp/videohub-debug.apk
+# 2. Copy the APK to the router.
+scp -i ~/.ssh/id_ed25519_agent_remote app/build/outputs/apk/debug/app-debug.apk root@192.168.8.1:/tmp/videohub-debug.apk
 
-# 3. Log in to the router and connect to the TV box over ADB.
-ssh <router-user>@<router-ip>
-adb connect <tv-box-ip>:5555
-adb devices
+# 3. From this machine, ask the router to connect to the Google TV Streamer.
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb connect 192.168.8.109:5555 && adb devices -l'
 
-# 4. Install or update VideoHub on the TV box.
-adb install -r -d /tmp/videohub-debug.apk
+# 4. Install or update VideoHub through router-side ADB.
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb -s 192.168.8.109:5555 install -r -d /tmp/videohub-debug.apk'
 ```
 
-Current local SSH check:
-
-- No passwordless SSH entry for `182.168.8.1` was found.
-- `182.168.8.1:22` timed out during non-interactive SSH checks.
-- `192.168.8.1` exists in `~/.ssh/known_hosts`, but passwordless login failed
-  for users `root`, `admin`, and `tao` with the existing local private keys.
-
-Required before using this workflow:
+Useful checks:
 
 ```bash
-ssh -o BatchMode=yes <router-user>@<router-ip> 'echo SSH_OK'
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'echo SSH_OK'
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb connect 192.168.8.109:5555; adb devices -l'
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb -s 192.168.8.109:5555 shell getprop ro.product.model'
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'sed -n "1,120p" /root/tv_sleep.sh'
+```
+
+Router-side interactive equivalent:
+
+```bash
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1
+adb connect 192.168.8.109:5555
+adb devices
+adb -s 192.168.8.109:5555 shell getprop ro.product.model
+adb -s 192.168.8.109:5555 install -r -d /tmp/videohub-debug.apk
 ```
 
 Build:
