@@ -53,6 +53,8 @@ enter key to sleep the TV.
 
 Verified TV target:
 
+- In this project, "TV", "Google TV", and "Google TV box" refer to this
+  `192.168.8.109` device unless another target is explicitly named.
 - ADB serial: `192.168.8.109:5555`
 - Product: `Google TV Streamer`
 - Manufacturer: `Google`
