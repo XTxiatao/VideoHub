@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">VideoHub</string>
+    <string name="home_title">VideoHub</string>
+    <string name="home_subtitle">FocusLock video client for Android TV</string>
+    <string name="entry_library">视频墙</string>
+    <string name="entry_downloads">下载队列</string>
+    <string name="entry_playback">播放器</string>
+</resources>
