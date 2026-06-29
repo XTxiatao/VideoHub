@@ -1,0 +1,46 @@
+# VideoHub project rules
+
+Keep this file in sync with AGENTS.md, CLAUDE.md, and the router debugging
+section of README.md.
+
+VideoHub is the Android TV / Google TV video-wall client for FocusLock video
+services. It should behave as a large-screen FocusLock AList/video client, not
+as an independent scanner or media server. Package name: com.focuslock.videohub.
+
+When a task mentions TV, Google TV, install, launch, screenshot, or ADB, assume
+the target is the Google TV Streamer at 192.168.8.109:5555 unless another target
+is explicitly named.
+
+Do not conclude that no TV is available only because local adb devices is empty.
+The verified path is:
+
+1. Local machine
+2. SSH to router root@192.168.8.1 with ~/.ssh/id_ed25519_agent_remote
+3. Router-side /usr/bin/adb
+4. Google TV Streamer serial 192.168.8.109:5555
+
+Build:
+
+ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk ./gradlew :app:assembleDebug
+
+Install through router:
+
+scp -i ~/.ssh/id_ed25519_agent_remote app/build/outputs/apk/debug/app-debug.apk root@192.168.8.1:/tmp/videohub-debug.apk
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb connect 192.168.8.109:5555 && adb devices -l'
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb -s 192.168.8.109:5555 install -r -d /tmp/videohub-debug.apk'
+
+Launch:
+
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb -s 192.168.8.109:5555 shell monkey -p com.focuslock.videohub 1'
+
+Screenshot:
+
+ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb -s 192.168.8.109:5555 exec-out screencap -p' > videohub_google_tv.png
+
+If the user expects a screenshot in the Android client chat, upload the full
+image as an Agent attachment. Do not rely on a local path or Markdown image
+link.
+
+Optimize UI for TV remote navigation and visible focus states. Prefer
+FocusLock-provided catalog, metadata, artwork, subtitles, and playback URLs.
+Do not duplicate video bodies into this app.
