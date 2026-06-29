@@ -6,6 +6,22 @@ plugins {
 fun String.asBuildConfigString(): String =
     "\"" + replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
+fun localAListSecret(name: String, defaultValue: String = "", fallbackFile: String? = null): String {
+    val propertyValue = (findProperty(name) as? String)?.trim().orEmpty()
+    if (propertyValue.isNotBlank()) return propertyValue
+    val environmentValue = System.getenv(name)?.trim().orEmpty()
+    if (environmentValue.isNotBlank()) return environmentValue
+    val fallback = fallbackFile?.let { file(it) }
+    if (fallback != null && fallback.isFile) return fallback.readText().trim()
+    return defaultValue
+}
+
+val alistUsername = localAListSecret("ALIST_USERNAME", defaultValue = "admin")
+val alistPassword = localAListSecret(
+    "ALIST_PASSWORD",
+    fallbackFile = "${System.getProperty("user.home")}/.config/alist/.admin_password",
+)
+
 android {
     namespace = "com.focuslock.videohub"
     compileSdk = 35
@@ -16,8 +32,8 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
-        buildConfigField("String", "ALIST_USERNAME", (findProperty("ALIST_USERNAME") as? String).orEmpty().asBuildConfigString())
-        buildConfigField("String", "ALIST_PASSWORD", (findProperty("ALIST_PASSWORD") as? String).orEmpty().asBuildConfigString())
+        buildConfigField("String", "ALIST_USERNAME", alistUsername.asBuildConfigString())
+        buildConfigField("String", "ALIST_PASSWORD", alistPassword.asBuildConfigString())
     }
 
     buildFeatures {

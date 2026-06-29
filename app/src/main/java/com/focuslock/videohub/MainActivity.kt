@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -35,7 +36,9 @@ import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val executor = Executors.newSingleThreadExecutor()
+    private val dataExecutor = Executors.newSingleThreadExecutor()
+    private val playbackExecutor = Executors.newSingleThreadExecutor()
+    private val resourceExecutor = Executors.newFixedThreadPool(4)
     private lateinit var sidebar: LinearLayout
     private lateinit var grid: GridLayout
     private lateinit var status: TextView
@@ -50,7 +53,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        executor.shutdownNow()
+        dataExecutor.shutdownNow()
+        playbackExecutor.shutdownNow()
+        resourceExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -131,7 +136,7 @@ class MainActivity : Activity() {
     private fun loadVideoWall() {
         status.text = "正在同步 AList 元数据..."
         grid.removeAllViews()
-        executor.execute {
+        dataExecutor.execute {
             val result = runCatching {
                 val client = AListClient(AListConfig())
                 val dbFile = client.downloadVideoDatabase(File(cacheDir, "video_library.db"))
@@ -149,6 +154,7 @@ class MainActivity : Activity() {
                         "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组"
                     }
                 }.onFailure { error ->
+                    Log.e(TAG, "Failed to load video wall", error)
                     status.text = "AList 连接失败"
                     renderSidebar(emptyList())
                     renderMessage("无法加载视频墙", error.message.orEmpty())
@@ -336,11 +342,13 @@ class MainActivity : Activity() {
             return
         }
         status.text = "正在申请播放直链..."
-        executor.execute {
+        playbackExecutor.execute {
             val result = runCatching {
+                val playbackUrl = AListClient(AListConfig()).playbackUrlFor(item.remotePath)
+                cacheSubtitlesInBackground(item.subtitleResources)
                 PlaybackLaunch(
-                    playbackUrl = AListClient(AListConfig()).playbackUrlFor(item.remotePath),
-                    subtitles = cachedSubtitles(item.subtitleResources),
+                    playbackUrl = playbackUrl,
+                    subtitles = cachedSubtitleFiles(item.subtitleResources),
                 )
             }
             mainHandler.post {
@@ -364,6 +372,7 @@ class MainActivity : Activity() {
                             ),
                     )
                 }.onFailure { error ->
+                    Log.e(TAG, "Failed to start playback path=${item.remotePath}", error)
                     status.text = "播放直链申请失败"
                     Toast.makeText(
                         this,
@@ -427,7 +436,7 @@ class MainActivity : Activity() {
             subscription = value("uploader", "channel_title", "owner", "author"),
             source = value("source_title", "source", "platform"),
             collection = value("collection_title", "series_title", "album_title", "playlist_title"),
-            remotePath = value("path", "file_path", "remote_path", "alist_path", "source_path"),
+            remotePath = value("relative_path", "path", "file_path", "remote_path", "alist_path", "source_path", "video_url"),
             durationSeconds = longValue("duration", "duration_seconds"),
             subtitles = subtitleResources(
                 subtitlesJson = value("subtitles_json", "subtitle_paths_json", "subtitle_candidates_json"),
@@ -447,7 +456,17 @@ class MainActivity : Activity() {
             subscription = value("uploader", "channel_title", "owner", "author"),
             source = value("source_title", "source", "platform"),
             collection = value("collection_title", "series_title", "album_title", "playlist_title"),
-            remotePath = value("path", "file_path", "remote_path", "alist_path", "source_path", "download_path"),
+            remotePath = value(
+                "relative_path",
+                "path",
+                "file_path",
+                "remote_path",
+                "alist_path",
+                "source_path",
+                "download_path",
+                "playable_video_url",
+                "video_url",
+            ),
             durationSeconds = longValue("duration", "duration_seconds"),
             subtitles = subtitleResources(
                 subtitlesJson = value("subtitles_json", "subtitle_candidates_json", "subtitle_paths_json"),
@@ -598,7 +617,7 @@ class MainActivity : Activity() {
             BitmapFactory.decodeFile(posterCache.absolutePath)?.also { target.setImageBitmap(it) }
             return
         }
-        executor.execute {
+        resourceExecutor.execute {
             val bitmapFile = runCatching {
                 val resolvedUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
                     url
@@ -636,6 +655,25 @@ class MainActivity : Activity() {
                 }
                 SubtitleFile(resource.displayName(), Uri.fromFile(target).toString(), extension)
             }.getOrNull()
+        }
+    }
+
+    private fun cachedSubtitleFiles(resources: List<String>): List<SubtitleFile> =
+        resources.mapNotNull { resource ->
+            val extension = resource.fileExtension().ifBlank { "srt" }
+            val target = cacheFile("subtitles", resource, extension)
+            if (target.isFile && target.length() > 0L) {
+                SubtitleFile(resource.displayName(), Uri.fromFile(target).toString(), extension)
+            } else {
+                null
+            }
+        }
+
+    private fun cacheSubtitlesInBackground(resources: List<String>) {
+        if (resources.isEmpty()) return
+        resourceExecutor.execute {
+            runCatching { cachedSubtitles(resources) }
+                .onFailure { error -> Log.w(TAG, "Subtitle cache failed", error) }
         }
     }
 
@@ -778,16 +816,9 @@ class MainActivity : Activity() {
         val subtitles: List<SubtitleFile>,
     )
 
-    companion object {
-        private const val ALL_GROUP_KEY = "__all__"
-        private const val GRID_COLUMNS = 4
-        private const val UNCATEGORIZED_SERIES = "未归入剧集"
-    }
-
     private data class AListConfig(
         val baseUrls: List<String> = listOf(
             "http://192.168.8.223:5244",
-            "http://192.168.8.1:5244",
         ),
         val rootPath: String = "/115/FocusLock",
         val videoDbRelativePath: String = "video/database/video_library.db",
@@ -800,7 +831,7 @@ class MainActivity : Activity() {
         private var token = ""
 
         fun downloadVideoDatabase(target: File): File {
-            var lastError: Throwable? = null
+            val errors = mutableListOf<String>()
             for (baseUrl in config.baseUrls) {
                 activeBaseUrl = baseUrl.trimEnd('/')
                 val result = runCatching {
@@ -809,31 +840,40 @@ class MainActivity : Activity() {
                     target
                 }
                 if (result.isSuccess) return result.getOrThrow()
-                lastError = result.exceptionOrNull()
+                result.exceptionOrNull()?.also { error ->
+                    Log.w(TAG, "AList metadata load failed baseUrl=$activeBaseUrl", error)
+                    errors += "$activeBaseUrl: ${error.message.orEmpty()}"
+                }
                 token = ""
             }
-            throw IllegalStateException("AList metadata unavailable: ${lastError?.message}")
+            throw IllegalStateException("AList metadata unavailable: ${errors.joinToString("; ")}")
         }
 
         fun resolveResourceUrl(resource: String): String {
             val value = resource.trim()
             if (value.startsWith("http://") || value.startsWith("https://")) return value
-            return runCatching { resolveRawUrl(value) }.getOrDefault("")
+            return runCatching { resolveRawUrl(value, logFailures = false) }.getOrDefault("")
         }
 
         fun playbackUrlFor(remotePath: String): String =
-            resolveRawUrl(remotePath).ifBlank { throw IllegalStateException("AList did not return a playback URL") }
+            resolveRawUrl(remotePath, logFailures = true)
+                .ifBlank { throw IllegalStateException("AList did not return a playback URL") }
 
-        private fun resolveRawUrl(resource: String): String {
-            var lastError: Throwable? = null
+        private fun resolveRawUrl(resource: String, logFailures: Boolean): String {
+            val errors = mutableListOf<String>()
             for (baseUrl in config.baseUrls) {
                 activeBaseUrl = baseUrl.trimEnd('/')
                 val result = runCatching { rawUrlFor(remotePath(resource)) }
                 if (result.isSuccess) return result.getOrThrow()
-                lastError = result.exceptionOrNull()
+                result.exceptionOrNull()?.also { error ->
+                    if (logFailures) {
+                        Log.w(TAG, "AList resource resolve failed baseUrl=$activeBaseUrl resource=$resource", error)
+                    }
+                    errors += "$activeBaseUrl: ${error.message.orEmpty()}"
+                }
                 token = ""
             }
-            throw IllegalStateException("AList resource unavailable: ${lastError?.message}")
+            throw IllegalStateException("AList resource unavailable: ${errors.joinToString("; ")}")
         }
 
         private fun rawUrlFor(remotePath: String): String {
@@ -918,5 +958,12 @@ class MainActivity : Activity() {
 
         private fun String.urlPath(): String =
             split('/').joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+    }
+
+    companion object {
+        private const val TAG = "VideoHub"
+        private const val ALL_GROUP_KEY = "__all__"
+        private const val GRID_COLUMNS = 4
+        private const val UNCATEGORIZED_SERIES = "未归入剧集"
     }
 }
