@@ -1,6 +1,7 @@
 package com.focuslock.videohub
 
 import android.app.Activity
+import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -32,8 +33,12 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
+    private lateinit var sidebar: LinearLayout
     private lateinit var grid: GridLayout
     private lateinit var status: TextView
+    private lateinit var sectionTitle: TextView
+    private var library: VideoLibrary = VideoLibrary(emptyList(), emptyList())
+    private var selectedGroupKey: String = ALL_GROUP_KEY
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,31 +64,42 @@ class MainActivity : Activity() {
     }
 
     private fun createHomeView(): View {
-        val root = ScrollView(this).apply {
-            isFillViewport = true
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(getColor(R.color.surface_dark))
+            setPadding(dp(28), dp(28), dp(32), dp(30))
         }
+
+        val sidebarScroll = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(Color.rgb(18, 21, 23))
+        }
+        sidebar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(12))
+        }
+        sidebarScroll.addView(sidebar)
+        root.addView(sidebarScroll, LinearLayout.LayoutParams(dp(286), ViewGroup.LayoutParams.MATCH_PARENT))
+
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(42), dp(32), dp(42), dp(36))
+            setPadding(dp(28), 0, 0, 0)
         }
-        root.addView(content)
+        root.addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        content.addView(header, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
+        content.addView(header)
 
-        header.addView(TextView(this).apply {
+        sectionTitle = TextView(this).apply {
             text = getString(R.string.home_title)
             setTextColor(getColor(R.color.text_primary))
-            textSize = 34f
+            textSize = 30f
             typeface = Typeface.DEFAULT_BOLD
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        header.addView(sectionTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         status = TextView(this).apply {
             text = "正在连接 AList..."
@@ -93,12 +109,19 @@ class MainActivity : Activity() {
         }
         header.addView(status)
 
-        grid = GridLayout(this).apply {
-            columnCount = 4
-            useDefaultMargins = false
-            setPadding(0, dp(26), 0, 0)
+        val gridScroll = ScrollView(this).apply {
+            isFillViewport = true
+            setPadding(0, dp(22), 0, 0)
         }
-        content.addView(grid)
+        grid = GridLayout(this).apply {
+            columnCount = GRID_COLUMNS
+        }
+        gridScroll.addView(grid)
+        content.addView(gridScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            1f
+        ))
         return root
     }
 
@@ -109,23 +132,96 @@ class MainActivity : Activity() {
             val result = runCatching {
                 val client = AListClient(AListConfig())
                 val dbFile = client.downloadVideoDatabase(File(cacheDir, "video_library.db"))
-                readVideoItems(dbFile)
+                buildVideoLibrary(readVideoItems(dbFile))
             }
             mainHandler.post {
-                result.onSuccess { items ->
-                    renderVideoWall(items)
-                    status.text = if (items.isEmpty()) "没有视频资源" else "${items.size} 个视频资源"
+                result.onSuccess { loadedLibrary ->
+                    library = loadedLibrary
+                    selectedGroupKey = ALL_GROUP_KEY
+                    renderSidebar()
+                    renderSelectedGroup()
+                    status.text = if (loadedLibrary.items.isEmpty()) {
+                        "没有视频资源"
+                    } else {
+                        "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组"
+                    }
                 }.onFailure { error ->
                     status.text = "AList 连接失败"
+                    renderSidebar(emptyList())
                     renderMessage("无法加载视频墙", error.message.orEmpty())
                 }
             }
         }
     }
 
+    private fun renderSidebar(groups: List<VideoGroup> = library.groups) {
+        sidebar.removeAllViews()
+        sidebar.addView(TextView(this).apply {
+            text = "FocusLock"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(6), dp(8), dp(16))
+        })
+        groups.forEach { group -> sidebar.addView(groupMenuItem(group)) }
+    }
+
+    private fun groupMenuItem(group: VideoGroup): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isFocusable = true
+            isClickable = true
+            background = menuBackground(group.key == selectedGroupKey, false)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setOnFocusChangeListener { view, hasFocus ->
+                view.background = menuBackground(group.key == selectedGroupKey, hasFocus)
+            }
+            setOnClickListener {
+                selectedGroupKey = group.key
+                renderSidebar()
+                renderSelectedGroup()
+            }
+            addView(TextView(context).apply {
+                text = group.title
+                setTextColor(getColor(R.color.text_primary))
+                textSize = 17f
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 2
+            })
+            addView(TextView(context).apply {
+                text = "${group.seriesCount} 个剧集 · ${group.videoCount} 个视频"
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 12f
+                maxLines = 1
+                setPadding(0, dp(4), 0, 0)
+            })
+        }.also { item ->
+            item.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(8)) }
+        }
+
+    private fun renderSelectedGroup() {
+        val group = library.groups.firstOrNull { it.key == selectedGroupKey } ?: library.groups.firstOrNull()
+        val items = if (group == null || group.key == ALL_GROUP_KEY) library.items else library.items.filter { it.groupKey == group.key }
+        sectionTitle.text = group?.title ?: getString(R.string.home_title)
+        renderVideoWall(items)
+    }
+
     private fun renderVideoWall(items: List<VideoItem>) {
         grid.removeAllViews()
-        items.forEach { item -> grid.addView(videoCard(item)) }
+        if (items.isEmpty()) {
+            renderMessage("没有视频资源", "当前分组下没有可显示的视频。")
+            return
+        }
+        items.groupBy { it.series }
+            .toSortedMap(compareBy<String> { it == UNCATEGORIZED_SERIES }.thenBy { it })
+            .forEach { (series, seriesItems) ->
+                grid.addView(seriesHeader(series, seriesItems.size))
+                seriesItems.sortedWith(compareBy<VideoItem> { it.episodeSort }.thenBy { it.title })
+                    .forEach { item -> grid.addView(videoCard(item)) }
+            }
     }
 
     private fun renderMessage(title: String, body: String) {
@@ -149,8 +245,36 @@ class MainActivity : Activity() {
         }, GridLayout.LayoutParams().apply {
             width = dp(680)
             height = ViewGroup.LayoutParams.WRAP_CONTENT
+            columnSpec = GridLayout.spec(GridLayout.UNDEFINED, GRID_COLUMNS)
         })
     }
+
+    private fun seriesHeader(title: String, count: Int): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(10))
+            addView(TextView(context).apply {
+                text = title
+                setTextColor(getColor(R.color.text_primary))
+                textSize = 22f
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(context).apply {
+                text = "$count 集"
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 14f
+                gravity = Gravity.END
+            })
+        }.also { header ->
+            header.layoutParams = GridLayout.LayoutParams().apply {
+                width = dp(1148)
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
+                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, GRID_COLUMNS)
+                setMargins(0, dp(6), 0, dp(4))
+            }
+        }
 
     private fun videoCard(item: VideoItem): View {
         val poster = ImageView(this).apply {
@@ -175,7 +299,7 @@ class MainActivity : Activity() {
                 view.scaleY = if (hasFocus) 1.04f else 1f
             }
             setOnClickListener {
-                Toast.makeText(this@MainActivity, item.title, Toast.LENGTH_SHORT).show()
+                startPlayback(item)
             }
 
             addView(poster)
@@ -188,7 +312,7 @@ class MainActivity : Activity() {
                 setPadding(0, dp(11), 0, 0)
             })
             addView(TextView(context).apply {
-                text = item.subtitle
+                text = item.meta
                 setTextColor(getColor(R.color.text_secondary))
                 textSize = 13f
                 maxLines = 1
@@ -199,6 +323,36 @@ class MainActivity : Activity() {
                 width = dp(274)
                 height = dp(238)
                 setMargins(0, 0, dp(18), dp(20))
+            }
+        }
+    }
+
+    private fun startPlayback(item: VideoItem) {
+        if (item.remotePath.isBlank()) {
+            Toast.makeText(this, "缺少 AList 路径，无法播放", Toast.LENGTH_SHORT).show()
+            return
+        }
+        status.text = "正在申请播放直链..."
+        executor.execute {
+            val result = runCatching {
+                AListClient(AListConfig()).playbackUrlFor(item.remotePath)
+            }
+            mainHandler.post {
+                result.onSuccess { playbackUrl ->
+                    status.text = "${library.items.size} 个视频资源 · ${library.groups.size - 1} 个分组"
+                    startActivity(
+                        Intent(this, PlayerActivity::class.java)
+                            .putExtra(PlayerActivity.EXTRA_TITLE, item.title)
+                            .putExtra(PlayerActivity.EXTRA_URL, playbackUrl),
+                    )
+                }.onFailure { error ->
+                    status.text = "播放直链申请失败"
+                    Toast.makeText(
+                        this,
+                        error.message?.takeIf { it.isNotBlank() } ?: "无法获取播放地址",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
             }
         }
     }
@@ -217,33 +371,15 @@ class MainActivity : Activity() {
     private fun readVideoResources(db: SQLiteDatabase): List<VideoItem> {
         val cursor = db.rawQuery(
             """
-            SELECT title, uploader, source_title, collection_title, duration,
-                   thumbnail_url, thumbnail_url_candidates_json, assets_json,
-                   subtitles_json, subtitle_paths_json
+            SELECT *
             FROM video_resources
-            ORDER BY last_played_at DESC, metadata_cached_at DESC, upload_date DESC
             """.trimIndent(),
             null
         )
         cursor.use {
             return buildList {
                 while (cursor.moveToNext()) {
-                    val title = cursor.stringAt(0).ifBlank { "未命名视频" }
-                    val collection = cursor.stringAt(3)
-                        .ifBlank { cursor.stringAt(2) }
-                        .ifBlank { cursor.stringAt(1) }
-                    val hasSubtitle = cursor.stringAt(8).hasJsonItems() || cursor.stringAt(9).hasJsonItems()
-                    add(videoItem(
-                        title = title,
-                        collection = collection,
-                        durationSeconds = cursor.longAt(4),
-                        hasSubtitle = hasSubtitle,
-                        thumbnail = thumbnailResource(
-                            primary = cursor.stringAt(5),
-                            candidatesJson = cursor.stringAt(6),
-                            assetsJson = cursor.stringAt(7),
-                        ),
-                    ))
+                    add(cursor.toVideoItemFromResource())
                 }
             }
         }
@@ -252,53 +388,121 @@ class MainActivity : Activity() {
     private fun readVideos(db: SQLiteDatabase): List<VideoItem> {
         val cursor = db.rawQuery(
             """
-            SELECT title, uploader, source_title, duration,
-                   thumbnail_url, thumbnail_candidates_json,
-                   subtitles_json, subtitle_candidates_json
+            SELECT *
             FROM videos
-            WHERE deleted_at = ''
-            ORDER BY downloaded_at DESC, updated_at DESC, published_at DESC
+            ${if (db.hasColumn("videos", "deleted_at")) "WHERE deleted_at = ''" else ""}
             """.trimIndent(),
             null
         )
         cursor.use {
             return buildList {
                 while (cursor.moveToNext()) {
-                    val collection = cursor.stringAt(2).ifBlank { cursor.stringAt(1) }
-                    val hasSubtitle = cursor.stringAt(6).hasJsonItems() || cursor.stringAt(7).hasJsonItems()
-                    add(videoItem(
-                        title = cursor.stringAt(0).ifBlank { "未命名视频" },
-                        collection = collection,
-                        durationSeconds = cursor.longAt(3),
-                        hasSubtitle = hasSubtitle,
-                        thumbnail = thumbnailResource(
-                            primary = cursor.stringAt(4),
-                            candidatesJson = cursor.stringAt(5),
-                            assetsJson = "",
-                        ),
-                    ))
+                    add(cursor.toVideoItemFromVideos())
                 }
             }
         }
     }
 
+    private fun android.database.Cursor.toVideoItemFromResource(): VideoItem =
+        videoItem(
+            title = value("title", "name").ifBlank { "未命名视频" },
+            subscription = value("uploader", "channel_title", "owner", "author"),
+            source = value("source_title", "source", "platform"),
+            collection = value("collection_title", "series_title", "album_title", "playlist_title"),
+            remotePath = value("path", "file_path", "remote_path", "alist_path", "source_path"),
+            durationSeconds = longValue("duration", "duration_seconds"),
+            hasSubtitle = value("subtitles_json", "subtitle_paths_json", "subtitle_candidates_json").hasJsonItems(),
+            thumbnail = thumbnailResource(
+                primary = value("thumbnail_url", "poster_url", "cover_url"),
+                candidatesJson = value("thumbnail_url_candidates_json", "thumbnail_candidates_json"),
+                assetsJson = value("assets_json"),
+            ),
+        )
+
+    private fun android.database.Cursor.toVideoItemFromVideos(): VideoItem =
+        videoItem(
+            title = value("title", "name").ifBlank { "未命名视频" },
+            subscription = value("uploader", "channel_title", "owner", "author"),
+            source = value("source_title", "source", "platform"),
+            collection = value("collection_title", "series_title", "album_title", "playlist_title"),
+            remotePath = value("path", "file_path", "remote_path", "alist_path", "source_path", "download_path"),
+            durationSeconds = longValue("duration", "duration_seconds"),
+            hasSubtitle = value("subtitles_json", "subtitle_candidates_json", "subtitle_paths_json").hasJsonItems(),
+            thumbnail = thumbnailResource(
+                primary = value("thumbnail_url", "poster_url", "cover_url"),
+                candidatesJson = value("thumbnail_candidates_json", "thumbnail_url_candidates_json"),
+                assetsJson = value("assets_json"),
+            ),
+        )
+
     private fun videoItem(
         title: String,
+        subscription: String,
+        source: String,
         collection: String,
+        remotePath: String,
         durationSeconds: Long,
         hasSubtitle: Boolean,
         thumbnail: String?,
     ): VideoItem {
-        val subtitle = listOf(collection, formatDuration(durationSeconds), if (hasSubtitle) "字幕" else "")
+        val pathParts = remotePath.pathParts()
+        val group = subscription.ifBlank { source }.ifBlank { pathParts.firstOrNull().orEmpty() }.ifBlank { "未分组" }
+        val series = collection
+            .ifBlank { pathParts.dropLast(1).lastOrNull().orEmpty() }
+            .ifBlank { source }
+            .ifBlank { UNCATEGORIZED_SERIES }
+        val meta = listOf(formatDuration(durationSeconds), if (hasSubtitle) "字幕" else "", source)
             .filter { value -> value.isNotBlank() }
             .joinToString(" · ")
-        return VideoItem(title, subtitle, thumbnail.orEmpty())
+        return VideoItem(
+            title = title,
+            meta = meta.ifBlank { series },
+            thumbnailUrl = thumbnail.orEmpty(),
+            remotePath = remotePath,
+            group = group,
+            groupKey = group.groupKey(),
+            series = series,
+            episodeSort = episodeSortKey(title),
+        )
+    }
+
+    private fun buildVideoLibrary(items: List<VideoItem>): VideoLibrary {
+        val sortedItems = items.sortedWith(
+            compareBy<VideoItem> { it.group }
+                .thenBy { it.series }
+                .thenBy { it.episodeSort }
+                .thenBy { it.title }
+        )
+        val groups = buildList {
+            add(VideoGroup(ALL_GROUP_KEY, "全部视频", sortedItems.map { it.series }.distinct().size, sortedItems.size))
+            sortedItems.groupBy { it.groupKey }
+                .map { (_, groupItems) ->
+                    VideoGroup(
+                        key = groupItems.first().groupKey,
+                        title = groupItems.first().group,
+                        seriesCount = groupItems.map { it.series }.distinct().size,
+                        videoCount = groupItems.size,
+                    )
+                }
+                .sortedBy { it.title }
+                .forEach(::add)
+        }
+        return VideoLibrary(sortedItems, groups)
     }
 
     private fun SQLiteDatabase.hasTable(name: String): Boolean {
         rawQuery("SELECT name FROM sqlite_master WHERE type='table' AND name=?", arrayOf(name)).use {
             return it.moveToFirst()
         }
+    }
+
+    private fun SQLiteDatabase.hasColumn(table: String, column: String): Boolean {
+        rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                if (cursor.stringAt(1) == column) return true
+            }
+        }
+        return false
     }
 
     private fun thumbnailResource(primary: String, candidatesJson: String, assetsJson: String): String? {
@@ -364,6 +568,17 @@ class MainActivity : Activity() {
             if (focused) setStroke(dp(2), getColor(R.color.accent_green))
         }
 
+    private fun menuBackground(selected: Boolean, focused: Boolean): GradientDrawable =
+        GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+            setColor(when {
+                selected -> Color.rgb(38, 57, 55)
+                focused -> getColor(R.color.surface_panel_focused)
+                else -> Color.TRANSPARENT
+            })
+            if (selected || focused) setStroke(dp(2), getColor(R.color.accent_green))
+        }
+
     private fun formatDuration(seconds: Long): String {
         if (seconds <= 0L) return ""
         val hours = seconds / 3600
@@ -377,13 +592,66 @@ class MainActivity : Activity() {
     private fun android.database.Cursor.longAt(index: Int): Long =
         if (isNull(index)) 0L else getLong(index)
 
+    private fun android.database.Cursor.value(vararg names: String): String {
+        names.forEach { name ->
+            val index = getColumnIndex(name)
+            if (index >= 0) return stringAt(index)
+        }
+        return ""
+    }
+
+    private fun android.database.Cursor.longValue(vararg names: String): Long {
+        names.forEach { name ->
+            val index = getColumnIndex(name)
+            if (index >= 0) return longAt(index)
+        }
+        return 0L
+    }
+
+    private fun String.pathParts(): List<String> =
+        trim().trim('/').split('/').map { it.trim() }.filter { it.isNotBlank() }
+
+    private fun String.groupKey(): String =
+        lowercase().replace(Regex("\\s+"), " ").trim()
+
+    private fun episodeSortKey(title: String): Int =
+        Regex("""(?i)(?:第\s*)?(\d{1,4})\s*(?:集|话|期|ep|episode)?""")
+            .find(title)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?: Int.MAX_VALUE
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private data class VideoLibrary(
+        val items: List<VideoItem>,
+        val groups: List<VideoGroup>,
+    )
+
+    private data class VideoGroup(
+        val key: String,
+        val title: String,
+        val seriesCount: Int,
+        val videoCount: Int,
+    )
 
     private data class VideoItem(
         val title: String,
-        val subtitle: String,
+        val meta: String,
         val thumbnailUrl: String,
+        val remotePath: String,
+        val group: String,
+        val groupKey: String,
+        val series: String,
+        val episodeSort: Int,
     )
+
+    companion object {
+        private const val ALL_GROUP_KEY = "__all__"
+        private const val GRID_COLUMNS = 4
+        private const val UNCATEGORIZED_SERIES = "未归入剧集"
+    }
 
     private data class AListConfig(
         val baseUrls: List<String> = listOf(
@@ -405,7 +673,7 @@ class MainActivity : Activity() {
             for (baseUrl in config.baseUrls) {
                 activeBaseUrl = baseUrl.trimEnd('/')
                 val result = runCatching {
-                    val rawUrl = rawUrlFor(relativeRemotePath(config.videoDbRelativePath))
+                    val rawUrl = rawUrlFor(remotePath(config.videoDbRelativePath))
                     download(rawUrl, target)
                     target
                 }
@@ -419,7 +687,22 @@ class MainActivity : Activity() {
         fun resolveResourceUrl(resource: String): String {
             val value = resource.trim()
             if (value.startsWith("http://") || value.startsWith("https://")) return value
-            return runCatching { rawUrlFor(relativeRemotePath(value)) }.getOrDefault("")
+            return runCatching { resolveRawUrl(value) }.getOrDefault("")
+        }
+
+        fun playbackUrlFor(remotePath: String): String =
+            resolveRawUrl(remotePath).ifBlank { throw IllegalStateException("AList did not return a playback URL") }
+
+        private fun resolveRawUrl(resource: String): String {
+            var lastError: Throwable? = null
+            for (baseUrl in config.baseUrls) {
+                activeBaseUrl = baseUrl.trimEnd('/')
+                val result = runCatching { rawUrlFor(remotePath(resource)) }
+                if (result.isSuccess) return result.getOrThrow()
+                lastError = result.exceptionOrNull()
+                token = ""
+            }
+            throw IllegalStateException("AList resource unavailable: ${lastError?.message}")
         }
 
         private fun rawUrlFor(remotePath: String): String {
@@ -496,8 +779,11 @@ class MainActivity : Activity() {
             if (!temp.renameTo(target)) throw IllegalStateException("metadata database replace failed")
         }
 
-        private fun relativeRemotePath(relative: String): String =
-            config.rootPath.trimEnd('/') + "/" + relative.trim().trim('/')
+        private fun remotePath(path: String): String {
+            val value = path.trim()
+            if (value.startsWith("/")) return value
+            return config.rootPath.trimEnd('/') + "/" + value.trim('/')
+        }
 
         private fun String.urlPath(): String =
             split('/').joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
