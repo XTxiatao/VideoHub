@@ -44,3 +44,7 @@ link.
 Optimize UI for TV remote navigation and visible focus states. Prefer
 FocusLock-provided catalog, metadata, artwork, subtitles, and playback URLs.
 Do not duplicate video bodies into this app.
+
+When changing Android client code, build successfully and install the debug APK
+to the verified Google TV Streamer through the router workflow before reporting
+completion.

@@ -86,6 +86,7 @@ ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb -s 192.168.8.109:555
   URLs. Do not duplicate video bodies into this app.
 - Keep build and debugging instructions synchronized across `AGENTS.md`,
   `CLAUDE.md`, `.cursorrules`, and `README.md`.
-- When changing Android client code, build successfully before reporting
-  completion. If a TV validation or screenshot is requested, install through the
-  router workflow above.
+- When changing Android client code, build successfully and install the debug
+  APK to the verified Google TV Streamer through the router workflow above
+  before reporting completion. If a screenshot is requested, capture it after
+  installing and launching the app.

@@ -88,6 +88,10 @@ ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb connect 192.168.8.10
 ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb -s 192.168.8.109:5555 install -r -d /tmp/videohub-debug.apk'
 ```
 
+When changing Android client code, finish by building the debug APK and
+installing it to the verified Google TV Streamer through this router workflow
+before reporting completion.
+
 Useful checks:
 
 ```bash

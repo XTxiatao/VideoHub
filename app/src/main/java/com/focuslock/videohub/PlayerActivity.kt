@@ -2,13 +2,16 @@ package com.focuslock.videohub
 
 import android.app.Activity
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -26,6 +29,10 @@ class PlayerActivity : Activity() {
             finish()
             return
         }
+
+        val subtitleUris = intent.getStringArrayListExtra(EXTRA_SUBTITLE_URIS).orEmpty()
+        val subtitleLabels = intent.getStringArrayListExtra(EXTRA_SUBTITLE_LABELS).orEmpty()
+        val subtitleExtensions = intent.getStringArrayListExtra(EXTRA_SUBTITLE_EXTENSIONS).orEmpty()
 
         val playerView = PlayerView(this).apply {
             useController = true
@@ -68,7 +75,7 @@ class PlayerActivity : Activity() {
                     ).show()
                 }
             })
-            exoPlayer.setMediaItem(MediaItem.fromUri(url))
+            exoPlayer.setMediaItem(mediaItem(url, subtitleUris, subtitleLabels, subtitleExtensions))
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
         }
@@ -95,8 +102,41 @@ class PlayerActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    private fun mediaItem(
+        url: String,
+        subtitleUris: List<String>,
+        subtitleLabels: List<String>,
+        subtitleExtensions: List<String>,
+    ): MediaItem {
+        val subtitles = subtitleUris.mapIndexedNotNull { index, uri ->
+            val mimeType = subtitleMimeType(subtitleExtensions.getOrNull(index).orEmpty()) ?: return@mapIndexedNotNull null
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(uri))
+                .setMimeType(mimeType)
+                .setLanguage("zh")
+                .setLabel(subtitleLabels.getOrNull(index).orEmpty().ifBlank { "字幕 ${index + 1}" })
+                .setSelectionFlags(if (index == 0) C.SELECTION_FLAG_DEFAULT else 0)
+                .build()
+        }
+        return MediaItem.Builder()
+            .setUri(url)
+            .setSubtitleConfigurations(subtitles)
+            .build()
+    }
+
+    private fun subtitleMimeType(extension: String): String? =
+        when (extension.lowercase()) {
+            "srt" -> MimeTypes.APPLICATION_SUBRIP
+            "vtt", "webvtt" -> MimeTypes.TEXT_VTT
+            "ass", "ssa" -> MimeTypes.TEXT_SSA
+            "ttml", "xml", "dfxp" -> MimeTypes.APPLICATION_TTML
+            else -> null
+        }
+
     companion object {
         const val EXTRA_TITLE = "com.focuslock.videohub.extra.TITLE"
         const val EXTRA_URL = "com.focuslock.videohub.extra.URL"
+        const val EXTRA_SUBTITLE_URIS = "com.focuslock.videohub.extra.SUBTITLE_URIS"
+        const val EXTRA_SUBTITLE_LABELS = "com.focuslock.videohub.extra.SUBTITLE_LABELS"
+        const val EXTRA_SUBTITLE_EXTENSIONS = "com.focuslock.videohub.extra.SUBTITLE_EXTENSIONS"
     }
 }

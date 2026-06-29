@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -28,6 +29,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.ArrayList
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -335,15 +338,30 @@ class MainActivity : Activity() {
         status.text = "正在申请播放直链..."
         executor.execute {
             val result = runCatching {
-                AListClient(AListConfig()).playbackUrlFor(item.remotePath)
+                PlaybackLaunch(
+                    playbackUrl = AListClient(AListConfig()).playbackUrlFor(item.remotePath),
+                    subtitles = cachedSubtitles(item.subtitleResources),
+                )
             }
             mainHandler.post {
-                result.onSuccess { playbackUrl ->
+                result.onSuccess { launch ->
                     status.text = "${library.items.size} 个视频资源 · ${library.groups.size - 1} 个分组"
                     startActivity(
                         Intent(this, PlayerActivity::class.java)
                             .putExtra(PlayerActivity.EXTRA_TITLE, item.title)
-                            .putExtra(PlayerActivity.EXTRA_URL, playbackUrl),
+                            .putExtra(PlayerActivity.EXTRA_URL, launch.playbackUrl)
+                            .putStringArrayListExtra(
+                                PlayerActivity.EXTRA_SUBTITLE_URIS,
+                                ArrayList(launch.subtitles.map { it.uri }),
+                            )
+                            .putStringArrayListExtra(
+                                PlayerActivity.EXTRA_SUBTITLE_LABELS,
+                                ArrayList(launch.subtitles.map { it.label }),
+                            )
+                            .putStringArrayListExtra(
+                                PlayerActivity.EXTRA_SUBTITLE_EXTENSIONS,
+                                ArrayList(launch.subtitles.map { it.extension }),
+                            ),
                     )
                 }.onFailure { error ->
                     status.text = "播放直链申请失败"
@@ -411,7 +429,11 @@ class MainActivity : Activity() {
             collection = value("collection_title", "series_title", "album_title", "playlist_title"),
             remotePath = value("path", "file_path", "remote_path", "alist_path", "source_path"),
             durationSeconds = longValue("duration", "duration_seconds"),
-            hasSubtitle = value("subtitles_json", "subtitle_paths_json", "subtitle_candidates_json").hasJsonItems(),
+            subtitles = subtitleResources(
+                subtitlesJson = value("subtitles_json", "subtitle_paths_json", "subtitle_candidates_json"),
+                candidatesJson = value("subtitle_candidates_json", "subtitle_paths_json"),
+                assetsJson = value("assets_json"),
+            ),
             thumbnail = thumbnailResource(
                 primary = value("thumbnail_url", "poster_url", "cover_url"),
                 candidatesJson = value("thumbnail_url_candidates_json", "thumbnail_candidates_json"),
@@ -427,7 +449,11 @@ class MainActivity : Activity() {
             collection = value("collection_title", "series_title", "album_title", "playlist_title"),
             remotePath = value("path", "file_path", "remote_path", "alist_path", "source_path", "download_path"),
             durationSeconds = longValue("duration", "duration_seconds"),
-            hasSubtitle = value("subtitles_json", "subtitle_candidates_json", "subtitle_paths_json").hasJsonItems(),
+            subtitles = subtitleResources(
+                subtitlesJson = value("subtitles_json", "subtitle_candidates_json", "subtitle_paths_json"),
+                candidatesJson = value("subtitle_candidates_json", "subtitle_paths_json"),
+                assetsJson = value("assets_json"),
+            ),
             thumbnail = thumbnailResource(
                 primary = value("thumbnail_url", "poster_url", "cover_url"),
                 candidatesJson = value("thumbnail_candidates_json", "thumbnail_url_candidates_json"),
@@ -442,7 +468,7 @@ class MainActivity : Activity() {
         collection: String,
         remotePath: String,
         durationSeconds: Long,
-        hasSubtitle: Boolean,
+        subtitles: List<String>,
         thumbnail: String?,
     ): VideoItem {
         val pathParts = remotePath.pathParts()
@@ -451,7 +477,7 @@ class MainActivity : Activity() {
             .ifBlank { pathParts.dropLast(1).lastOrNull().orEmpty() }
             .ifBlank { source }
             .ifBlank { UNCATEGORIZED_SERIES }
-        val meta = listOf(formatDuration(durationSeconds), if (hasSubtitle) "字幕" else "", source)
+        val meta = listOf(formatDuration(durationSeconds), if (subtitles.isNotEmpty()) "字幕" else "", source)
             .filter { value -> value.isNotBlank() }
             .joinToString(" · ")
         return VideoItem(
@@ -463,6 +489,7 @@ class MainActivity : Activity() {
             groupKey = group.groupKey(),
             series = series,
             episodeSort = episodeSortKey(title),
+            subtitleResources = subtitles,
         )
     }
 
@@ -512,54 +539,146 @@ class MainActivity : Activity() {
         return firstJsonString(candidatesJson)
     }
 
+    private fun subtitleResources(subtitlesJson: String, candidatesJson: String, assetsJson: String): List<String> =
+        (assetResources(assetsJson, setOf("subtitle", "subtitles", "caption", "captions")) +
+            jsonResources(subtitlesJson) +
+            jsonResources(candidatesJson))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
     private fun firstAssetResource(json: String, allowedKinds: Set<String>): String? {
-        val assets = runCatching { JSONArray(json) }.getOrNull() ?: return null
-        for (index in 0 until assets.length()) {
-            val item = assets.optJSONObject(index) ?: continue
-            val kind = item.optString("kind").lowercase()
-            if (kind !in allowedKinds) continue
-            val url = item.optString("url").trim()
-            if (url.isNotBlank()) return url
-            val path = item.optString("path").trim()
-            if (path.isNotBlank()) return path
-        }
-        return null
+        return assetResources(json, allowedKinds).firstOrNull()
     }
 
-    private fun firstJsonString(json: String): String? {
-        val values = runCatching { JSONArray(json) }.getOrNull() ?: return null
-        for (index in 0 until values.length()) {
-            val value = values.optString(index).trim()
-            if (value.isNotBlank()) return value
+    private fun assetResources(json: String, allowedKinds: Set<String>): List<String> {
+        val assets = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (index in 0 until assets.length()) {
+                val item = assets.optJSONObject(index) ?: continue
+                val kind = item.optString("kind").lowercase()
+                if (kind !in allowedKinds) continue
+                val url = item.optString("url").trim()
+                if (url.isNotBlank()) {
+                    add(url)
+                    continue
+                }
+                val path = item.optString("path").trim()
+                if (path.isNotBlank()) add(path)
+            }
         }
-        return null
     }
 
-    private fun String.hasJsonItems(): Boolean =
-        runCatching { JSONArray(this).length() > 0 }.getOrDefault(false)
+    private fun jsonResources(json: String): List<String> {
+        val values = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (index in 0 until values.length()) {
+                when (val value = values.opt(index)) {
+                    is String -> if (value.trim().isNotBlank()) add(value.trim())
+                    is JSONObject -> {
+                        val url = value.optString("url").trim()
+                        val path = value.optString("path").trim()
+                        when {
+                            url.isNotBlank() -> add(url)
+                            path.isNotBlank() -> add(path)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun firstJsonString(json: String): String? =
+        jsonResources(json).firstOrNull()
 
     private fun loadPoster(url: String, target: ImageView) {
         if (url.isBlank()) return
+        val posterCache = cacheFile("posters", url, url.fileExtension().ifBlank { "img" })
+        if (posterCache.isFile && posterCache.length() > 0L) {
+            BitmapFactory.decodeFile(posterCache.absolutePath)?.also { target.setImageBitmap(it) }
+            return
+        }
         executor.execute {
-            val bitmap = runCatching {
+            val bitmapFile = runCatching {
                 val resolvedUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
                     url
                 } else {
                     AListClient(AListConfig()).resolveResourceUrl(url)
                 }
                 if (resolvedUrl.isBlank()) return@runCatching null
-                val connection = (URL(resolvedUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5_000
-                    readTimeout = 7_000
-                    requestMethod = "GET"
-                }
-                connection.inputStream.use { BitmapFactory.decodeStream(it) }
+                downloadUrlToFile(resolvedUrl, posterCache)
+                posterCache
             }.getOrNull()
-            if (bitmap != null) {
-                mainHandler.post { target.setImageBitmap(bitmap) }
+            if (bitmapFile != null) {
+                val bitmap = BitmapFactory.decodeFile(bitmapFile.absolutePath)
+                if (bitmap != null) {
+                    mainHandler.post { target.setImageBitmap(bitmap) }
+                }
             }
         }
     }
+
+    private fun cachedSubtitles(resources: List<String>): List<SubtitleFile> {
+        if (resources.isEmpty()) return emptyList()
+        val client = AListClient(AListConfig())
+        return resources.mapNotNull { resource ->
+            runCatching {
+                val extension = resource.fileExtension().ifBlank { "srt" }
+                val target = cacheFile("subtitles", resource, extension)
+                if (!target.isFile || target.length() <= 0L) {
+                    val resolvedUrl = if (resource.startsWith("http://") || resource.startsWith("https://")) {
+                        resource
+                    } else {
+                        client.resolveResourceUrl(resource)
+                    }
+                    if (resolvedUrl.isBlank()) return@runCatching null
+                    downloadUrlToFile(resolvedUrl, target)
+                }
+                SubtitleFile(resource.displayName(), Uri.fromFile(target).toString(), extension)
+            }.getOrNull()
+        }
+    }
+
+    private fun downloadUrlToFile(rawUrl: String, target: File) {
+        target.parentFile?.mkdirs()
+        val temp = File(target.parentFile, target.name + ".download")
+        val connection = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8_000
+            readTimeout = 20_000
+        }
+        if (connection.responseCode !in 200..299) {
+            throw IllegalStateException("download HTTP ${connection.responseCode}")
+        }
+        connection.inputStream.use { input ->
+            temp.outputStream().use { output -> input.copyTo(output) }
+        }
+        if (temp.length() <= 0L) throw IllegalStateException("empty resource")
+        if (target.exists()) target.delete()
+        if (!temp.renameTo(target)) throw IllegalStateException("cache replace failed")
+    }
+
+    private fun cacheFile(directory: String, key: String, extension: String): File {
+        val safeExtension = extension.lowercase().replace(Regex("[^a-z0-9]"), "").ifBlank { "bin" }
+        return File(File(cacheDir, directory), "${key.sha256()}.$safeExtension")
+    }
+
+    private fun String.sha256(): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun String.fileExtension(): String {
+        val path = substringBefore('?').substringBefore('#')
+        val name = path.substringAfterLast('/')
+        return name.substringAfterLast('.', "").lowercase()
+    }
+
+    private fun String.displayName(): String =
+        substringBefore('?').substringBefore('#').substringAfterLast('/').ifBlank { "字幕" }
+
+    private fun String.hasJsonItems(): Boolean =
+        runCatching { JSONArray(this).length() > 0 }.getOrDefault(false)
 
     private fun panelBackground(focused: Boolean): GradientDrawable =
         GradientDrawable().apply {
@@ -645,6 +764,18 @@ class MainActivity : Activity() {
         val groupKey: String,
         val series: String,
         val episodeSort: Int,
+        val subtitleResources: List<String>,
+    )
+
+    private data class SubtitleFile(
+        val label: String,
+        val uri: String,
+        val extension: String,
+    )
+
+    private data class PlaybackLaunch(
+        val playbackUrl: String,
+        val subtitles: List<SubtitleFile>,
     )
 
     companion object {
