@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
@@ -35,6 +36,8 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.ArrayList
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -57,6 +60,8 @@ class MainActivity : Activity() {
     private var focusedItem: VideoItem? = null
     private var lastRefreshMs: Long = 0L
     private var appStartMs: Long = 0L
+    private val posterTargets = Collections.newSetFromMap(WeakHashMap<ImageView, Boolean>())
+    @Volatile private var posterLoadGeneration: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         appStartMs = System.currentTimeMillis()
@@ -67,10 +72,16 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        releasePosterBitmaps()
         dataExecutor.shutdownNow()
         playbackExecutor.shutdownNow()
         resourceExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    override fun onStop() {
+        releasePosterBitmaps()
+        super.onStop()
     }
 
     override fun onResume() {
@@ -499,7 +510,7 @@ class MainActivity : Activity() {
                 dp(136)
             )
         }
-        loadPoster(item.thumbnailUrl, poster)
+        loadPoster(item.thumbnailUrl, poster, dp(232), dp(136))
 
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -576,7 +587,7 @@ class MainActivity : Activity() {
         }
         heroPoster.setImageDrawable(null)
         heroPoster.setBackgroundColor(Color.rgb(31, 36, 38))
-        loadPoster(item.thumbnailUrl, heroPoster)
+        loadPoster(item.thumbnailUrl, heroPoster, dp(260), dp(300))
     }
 
     private fun cardMeta(item: VideoItem): String {
@@ -736,6 +747,7 @@ class MainActivity : Activity() {
             mainHandler.post {
                 result.onSuccess { launch ->
                     status.text = "${library.items.size} 个视频资源 · ${library.groups.size - 1} 个分组"
+                    releasePosterBitmaps()
                     startActivity(
                         Intent(this, PlayerActivity::class.java)
                             .putExtra(PlayerActivity.EXTRA_TITLE, item.title)
@@ -998,31 +1010,63 @@ class MainActivity : Activity() {
     private fun firstJsonString(json: String): String? =
         jsonResources(json).firstOrNull()
 
-    private fun loadPoster(url: String, target: ImageView) {
+    private fun loadPoster(url: String, target: ImageView, reqWidth: Int, reqHeight: Int) {
         if (url.isBlank()) return
+        posterTargets.add(target)
+        val generation = posterLoadGeneration
         val posterCache = cacheFile("posters", url, url.fileExtension().ifBlank { "img" })
-        if (posterCache.isFile && posterCache.length() > 0L) {
-            BitmapFactory.decodeFile(posterCache.absolutePath)?.also { target.setImageBitmap(it) }
-            return
-        }
         resourceExecutor.execute {
             val bitmapFile = runCatching {
-                val resolvedUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
-                    url
-                } else {
-                    AListClient(AListConfig(), prefs).resolveResourceUrl(url)
+                if (!posterCache.isFile || posterCache.length() <= 0L) {
+                    val resolvedUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
+                        url
+                    } else {
+                        AListClient(AListConfig(), prefs).resolveResourceUrl(url)
+                    }
+                    if (resolvedUrl.isBlank()) return@runCatching null
+                    downloadUrlToFile(resolvedUrl, posterCache)
                 }
-                if (resolvedUrl.isBlank()) return@runCatching null
-                downloadUrlToFile(resolvedUrl, posterCache)
                 posterCache
             }.getOrNull()
             if (bitmapFile != null) {
-                val bitmap = BitmapFactory.decodeFile(bitmapFile.absolutePath)
+                val bitmap = decodePosterFile(bitmapFile, reqWidth, reqHeight)
                 if (bitmap != null) {
-                    mainHandler.post { target.setImageBitmap(bitmap) }
+                    mainHandler.post {
+                        if (posterLoadGeneration == generation) {
+                            target.setImageBitmap(bitmap)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private fun decodePosterFile(file: File, reqWidth: Int, reqHeight: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, reqWidth, reqHeight)
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, options)
+    }
+
+    private fun calculateInSampleSize(width: Int, height: Int, reqWidth: Int, reqHeight: Int): Int {
+        var sampleSize = 1
+        var halfWidth = width / 2
+        var halfHeight = height / 2
+        while (halfWidth / sampleSize >= reqWidth && halfHeight / sampleSize >= reqHeight) {
+            sampleSize *= 2
+        }
+        return sampleSize.coerceAtLeast(1)
+    }
+
+    private fun releasePosterBitmaps() {
+        posterLoadGeneration++
+        if (::heroPoster.isInitialized) heroPoster.setImageDrawable(null)
+        posterTargets.forEach { it.setImageDrawable(null) }
+        posterTargets.clear()
     }
 
     private fun cachedSubtitles(resources: List<String>): List<SubtitleFile> {
