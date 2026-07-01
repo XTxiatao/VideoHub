@@ -156,7 +156,7 @@ class MainActivity : Activity() {
         }
         root.addView(header, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(76),
+            dp(88),
         ))
 
         tabsRow = LinearLayout(this).apply {
@@ -169,11 +169,11 @@ class MainActivity : Activity() {
         ContentTab.values().forEachIndexed { index, tab ->
             tabsRow.addView(tabView(tab), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(56),
+                dp(64),
             ).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                leftMargin = if (index == 0) dp(10) else 0
-                rightMargin = dp(18)
+                leftMargin = if (index == 0) dp(18) else 0
+                rightMargin = dp(24)
             })
         }
 
@@ -203,7 +203,7 @@ class MainActivity : Activity() {
         }.apply {
             clipToPadding = false
             clipChildren = false
-            setPadding(dp(36), dp(24), dp(36), dp(24))
+            setPadding(dp(70), dp(40), dp(70), dp(40))
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             isFocusable = false
             itemAnimator = null
@@ -267,7 +267,7 @@ class MainActivity : Activity() {
             isClickable = true
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(22), dp(6), dp(22), dp(6))
+            setPadding(dp(26), dp(8), dp(26), dp(8))
             setOnClickListener {
                 switchToTab(tab, requestContentFocus = false)
             }
@@ -306,7 +306,7 @@ class MainActivity : Activity() {
             val active = tab == selectedTab
             val focused = view.hasFocus()
             view.setTextColor(getColor(if (active || focused) R.color.text_primary else R.color.text_secondary))
-            view.background = tabBackground(active, focused)
+            view.background = tabBackground()
             view.scaleX = if (active || focused) TAB_ACTIVE_SCALE else 1f
             view.scaleY = if (active || focused) TAB_ACTIVE_SCALE else 1f
             view.translationZ = when {
@@ -802,7 +802,7 @@ class MainActivity : Activity() {
             isFocusable = true
             isClickable = true
             background = panelBackground(false)
-            foreground = cardForeground(false)
+            foreground = cardForeground()
             clipToOutline = true
             clipChildren = false
             clipToPadding = false
@@ -810,7 +810,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply {
-                setMargins(dp(7), dp(7), dp(7), dp(16))
+                setMargins(dp(22), dp(18), dp(22), dp(30))
             }
         }
         val poster = ImageView(this).apply {
@@ -920,7 +920,7 @@ class MainActivity : Activity() {
             card.meta.text = collectionMeta(series)
             applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
-                (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
+                (view as? FrameLayout)?.foreground = cardForeground()
                 view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 view.scaleY = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 if (hasFocus) {
@@ -947,7 +947,7 @@ class MainActivity : Activity() {
             card.root.setOnKeyListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
-            card.root.foreground = cardForeground(false)
+            card.root.foreground = cardForeground()
         }
     }
 
@@ -992,7 +992,7 @@ class MainActivity : Activity() {
             card.meta.text = sourceGroupMeta(subscription)
             applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
-                (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
+                (view as? FrameLayout)?.foreground = cardForeground()
                 view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 view.scaleY = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 if (hasFocus) {
@@ -1019,7 +1019,7 @@ class MainActivity : Activity() {
             card.root.setOnKeyListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
-            card.root.foreground = cardForeground(false)
+            card.root.foreground = cardForeground()
         }
     }
 
@@ -1071,7 +1071,7 @@ class MainActivity : Activity() {
             card.progress.visibility = if (pendingPlaybackPath == item.remotePath) View.VISIBLE else View.GONE
             applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
-                (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
+                (view as? FrameLayout)?.foreground = cardForeground()
                 view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 view.scaleY = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 if (hasFocus) {
@@ -1106,7 +1106,7 @@ class MainActivity : Activity() {
             card.root.setOnKeyListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
-            card.root.foreground = cardForeground(false)
+            card.root.foreground = cardForeground()
             card.duration.visibility = View.GONE
             card.progress.visibility = View.GONE
         }
@@ -2224,18 +2224,16 @@ class MainActivity : Activity() {
             if (focused) setStroke(dp(2), getColor(R.color.accent_green))
         }
 
-    private fun cardForeground(focused: Boolean): Drawable =
+    private fun cardForeground(): Drawable =
         GradientDrawable().apply {
             cornerRadius = dp(8).toFloat()
             setColor(Color.TRANSPARENT)
-            if (focused) setStroke(dp(3), getColor(R.color.accent_green))
         }
 
-    private fun tabBackground(active: Boolean, focused: Boolean): GradientDrawable =
+    private fun tabBackground(): GradientDrawable =
         GradientDrawable().apply {
             cornerRadius = dp(8).toFloat()
-            setColor(getColor(if (active) R.color.surface_panel_focused else R.color.surface_panel))
-            if (focused) setStroke(dp(2), getColor(R.color.accent_green))
+            setColor(Color.TRANSPARENT)
         }
 
     private fun formatDuration(seconds: Long): String {
@@ -2632,8 +2630,8 @@ class MainActivity : Activity() {
         private const val RESUME_THRESHOLD_MS = 30L * 1000
         private const val POSTER_GRID_COLUMNS = 3
         private const val EPISODE_GRID_COLUMNS = 3
-        private const val TAB_ACTIVE_SCALE = 1.10f
-        private const val CARD_FOCUSED_SCALE = 1.10f
+        private const val TAB_ACTIVE_SCALE = 1.20f
+        private const val CARD_FOCUSED_SCALE = 1.20f
         private const val VIEW_TYPE_SERIES = 1
         private const val VIEW_TYPE_EPISODE = 2
         private const val VIEW_TYPE_SUBSCRIPTION = 3

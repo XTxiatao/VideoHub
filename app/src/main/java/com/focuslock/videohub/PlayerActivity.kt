@@ -216,22 +216,8 @@ class PlayerActivity : Activity() {
         showControls()
         val focused = currentFocus
         if (focused != null && isControlView(focused)) {
-            if (focused === progressBar &&
-                (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
-            ) {
-                seekFromProgressKey(keyCode, immediate = (event?.repeatCount ?: 0) == 0)
+            if (handleFocusedControlKey(focused, keyCode, event)) {
                 return true
-            }
-            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
-                focused.performClick()
-                return true
-            }
-            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
-                keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
-                keyCode == KeyEvent.KEYCODE_DPAD_UP ||
-                keyCode == KeyEvent.KEYCODE_DPAD_DOWN
-            ) {
-                return super.onKeyDown(keyCode, event)
             }
         }
 
@@ -477,6 +463,7 @@ class PlayerActivity : Activity() {
                     }
                 }
                 addView(nextButton, controlLayoutParams())
+                configureBottomControlFocus()
             }
             addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(76)))
             layoutParams = FrameLayout.LayoutParams(
@@ -493,6 +480,7 @@ class PlayerActivity : Activity() {
 
     private fun controlIconButton(icon: Int, description: String): ImageButton =
         ImageButton(this).apply {
+            id = View.generateViewId()
             setImageResource(icon)
             setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
             background = getDrawable(R.drawable.player_control_button_background)
@@ -504,6 +492,7 @@ class PlayerActivity : Activity() {
 
     private fun controlTextButton(label: String, description: String): TextView =
         TextView(this).apply {
+            id = View.generateViewId()
             text = label
             contentDescription = description
             gravity = Gravity.CENTER
@@ -514,6 +503,94 @@ class PlayerActivity : Activity() {
             isFocusable = true
             isClickable = true
         }
+
+    private fun configureBottomControlFocus() {
+        progressBar.id = View.generateViewId()
+        playPauseButton.id = View.generateViewId()
+        val buttons = bottomControlButtons()
+        buttons.forEachIndexed { index, button ->
+            button.nextFocusLeftId = buttons.getOrNull(index - 1)?.id ?: button.id
+            button.nextFocusRightId = buttons.getOrNull(index + 1)?.id ?: button.id
+            button.nextFocusUpId = progressBar.id
+            button.nextFocusDownId = button.id
+        }
+        progressBar.nextFocusUpId = playPauseButton.id
+        progressBar.nextFocusDownId = speedButton.id
+        playPauseButton.nextFocusDownId = progressBar.id
+    }
+
+    private fun bottomControlButtons(): List<View> =
+        buildList {
+            if (::speedButton.isInitialized) add(speedButton)
+            if (::loopModeButton.isInitialized) add(loopModeButton)
+            subtitleButton?.let { add(it) }
+            if (::previousButton.isInitialized) add(previousButton)
+            if (::nextButton.isInitialized) add(nextButton)
+        }
+
+    private fun handleFocusedControlKey(focused: View, keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+            focused.performClick()
+            return true
+        }
+        if (focused === progressBar) {
+            return when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    seekFromProgressKey(keyCode, immediate = (event?.repeatCount ?: 0) == 0)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    speedButton.requestFocus()
+                    showControls(autoHide = false)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    playPauseButton.requestFocus()
+                    showControls()
+                    true
+                }
+                else -> false
+            }
+        }
+        if (focused === playPauseButton) {
+            return when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    progressBar.requestFocus()
+                    showControls(autoHide = false)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_UP -> true
+                else -> false
+            }
+        }
+        val buttons = bottomControlButtons()
+        val index = buttons.indexOf(focused)
+        if (index >= 0) {
+            return when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    buttons.getOrNull(index - 1)?.requestFocus()
+                    showControls()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    buttons.getOrNull(index + 1)?.requestFocus()
+                    showControls()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    progressBar.requestFocus()
+                    showControls(autoHide = false)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> true
+                else -> false
+            }
+        }
+        return false
+    }
 
     private fun showControls(autoHide: Boolean = true, focusTarget: View? = null) {
         if (::controlsLayer.isInitialized) {
@@ -938,7 +1015,8 @@ class PlayerActivity : Activity() {
         subtitleButton?.apply {
             val enabled = selectedSubtitleIndex != 0
             visibility = View.VISIBLE
-            isEnabled = subtitleOptions.isNotEmpty() || currentHasSubtitleResources
+            isEnabled = true
+            isFocusable = true
             setImageResource(androidx.media3.ui.R.drawable.exo_ic_subtitle_on)
             setColorFilter(
                 if (enabled) Color.WHITE else Color.rgb(145, 145, 145),
@@ -968,8 +1046,9 @@ class PlayerActivity : Activity() {
         if (!::loopModeButton.isInitialized) return
         loopModeButton.setImageResource(loopModeIconRes(playbackLoopMode))
         loopModeButton.contentDescription = "切换循环模式，当前${playbackLoopMode.label}"
-        loopModeButton.isEnabled = player != null
-        loopModeButton.alpha = if (player != null) 1f else 0.55f
+        loopModeButton.isEnabled = true
+        loopModeButton.isFocusable = true
+        loopModeButton.alpha = 1f
     }
 
     private fun updateQueueButtons(displayPositionMs: Long = player?.currentPosition ?: 0L) {
@@ -978,8 +1057,10 @@ class PlayerActivity : Activity() {
         val previousEnabled = !pendingMediaSwitch && (playbackIndex > 0 || loopCanWrap || displayPositionMs > 3000L)
         val nextEnabled = !pendingMediaSwitch &&
             ((playbackIndex >= 0 && playbackIndex < playbackQueue.lastIndex) || loopCanWrap)
-        previousButton.isEnabled = previousEnabled
-        nextButton.isEnabled = nextEnabled
+        previousButton.isEnabled = true
+        nextButton.isEnabled = true
+        previousButton.isFocusable = true
+        nextButton.isFocusable = true
         previousButton.alpha = if (previousEnabled) 1f else 0.42f
         nextButton.alpha = if (nextEnabled) 1f else 0.42f
     }
