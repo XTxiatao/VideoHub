@@ -1,6 +1,7 @@
 package com.focuslock.videohub
 
 import android.app.Activity
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -16,14 +17,21 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import java.security.MessageDigest
+import java.nio.charset.StandardCharsets
 
 class PlayerActivity : Activity() {
     private var player: ExoPlayer? = null
+    private lateinit var prefs: SharedPreferences
+    private var remotePath: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("videohub", MODE_PRIVATE)
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         val url = intent.getStringExtra(EXTRA_URL).orEmpty()
+        remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
+        val startPositionMs = intent.getLongExtra(EXTRA_START_POSITION_MS, 0L)
         if (url.isBlank()) {
             Toast.makeText(this, "播放地址为空", Toast.LENGTH_LONG).show()
             finish()
@@ -68,14 +76,22 @@ class PlayerActivity : Activity() {
             playerView.player = exoPlayer
             exoPlayer.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
+                    saveProgress()
                     Toast.makeText(
                         this@PlayerActivity,
                         error.message ?: "播放器打开失败",
                         Toast.LENGTH_LONG,
                     ).show()
                 }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED) {
+                        saveProgress(markWatched = true)
+                    }
+                }
             })
             exoPlayer.setMediaItem(mediaItem(url, subtitleUris, subtitleLabels, subtitleExtensions))
+            if (startPositionMs > 0L) exoPlayer.seekTo(startPositionMs)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
         }
@@ -83,18 +99,35 @@ class PlayerActivity : Activity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            saveProgress()
             finish()
             return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+            player?.seekBack()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            player?.seekForward()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+            player?.let { exoPlayer ->
+                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                return true
+            }
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onStop() {
+        saveProgress()
         player?.pause()
         super.onStop()
     }
 
     override fun onDestroy() {
+        saveProgress()
         player?.release()
         player = null
         super.onDestroy()
@@ -132,9 +165,32 @@ class PlayerActivity : Activity() {
             else -> null
         }
 
+    private fun saveProgress(markWatched: Boolean = false) {
+        val path = remotePath
+        val exoPlayer = player ?: return
+        if (path.isBlank()) return
+        val key = "playback_${path.sha256()}"
+        val durationMs = exoPlayer.duration.takeIf { it > 0L } ?: 0L
+        val positionMs = if (markWatched && durationMs > 0L) durationMs else exoPlayer.currentPosition.coerceAtLeast(0L)
+        val watched = markWatched || (durationMs > 0L && positionMs > durationMs * 0.92f)
+        prefs.edit()
+            .putLong("${key}_position", positionMs)
+            .putLong("${key}_duration", durationMs)
+            .putLong("${key}_updated", System.currentTimeMillis())
+            .putBoolean("${key}_watched", watched)
+            .apply()
+    }
+
+    private fun String.sha256(): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
     companion object {
         const val EXTRA_TITLE = "com.focuslock.videohub.extra.TITLE"
         const val EXTRA_URL = "com.focuslock.videohub.extra.URL"
+        const val EXTRA_REMOTE_PATH = "com.focuslock.videohub.extra.REMOTE_PATH"
+        const val EXTRA_START_POSITION_MS = "com.focuslock.videohub.extra.START_POSITION_MS"
         const val EXTRA_SUBTITLE_URIS = "com.focuslock.videohub.extra.SUBTITLE_URIS"
         const val EXTRA_SUBTITLE_LABELS = "com.focuslock.videohub.extra.SUBTITLE_LABELS"
         const val EXTRA_SUBTITLE_EXTENSIONS = "com.focuslock.videohub.extra.SUBTITLE_EXTENSIONS"
