@@ -17,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -57,6 +58,7 @@ class PlayerActivity : Activity() {
     private var subtitleButton: ImageButton? = null
     private lateinit var playerView: PlayerView
     private lateinit var controlsLayer: FrameLayout
+    private lateinit var loadingOverlay: ProgressBar
     private lateinit var titleText: TextView
     private lateinit var playPauseButton: ImageButton
     private lateinit var speedButton: TextView
@@ -83,7 +85,7 @@ class PlayerActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("videohub", MODE_PRIVATE)
         currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
-        val url = intent.getStringExtra(EXTRA_URL).orEmpty()
+        val initialUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
         remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
         currentSourceLanguage = intent.getStringExtra(EXTRA_SOURCE_LANGUAGE).orEmpty()
         currentHasSubtitleResources = intent.getBooleanExtra(EXTRA_HAS_SUBTITLE_RESOURCES, false)
@@ -92,8 +94,8 @@ class PlayerActivity : Activity() {
                 .getString(KEY_LOOP_MODE, PlaybackLoopMode.SEQUENTIAL.storageValue),
         )
         val startPositionMs = intent.getLongExtra(EXTRA_START_POSITION_MS, 0L)
-        if (url.isBlank()) {
-            Toast.makeText(this, "播放地址为空", Toast.LENGTH_LONG).show()
+        if (remotePath.isBlank()) {
+            Toast.makeText(this, "缺少 AList 路径，无法播放", Toast.LENGTH_LONG).show()
             finish()
             return
         }
@@ -126,6 +128,10 @@ class PlayerActivity : Activity() {
             )
         }
         controlsLayer = buildControlsLayer()
+        loadingOverlay = ProgressBar(this).apply {
+            isIndeterminate = true
+            visibility = View.GONE
+        }
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(playerView)
@@ -136,11 +142,14 @@ class PlayerActivity : Activity() {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
+            addView(
+                loadingOverlay,
+                FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER),
+            )
         })
         updateSubtitleButton()
         updateLoopModeButton()
         updateQueueButtons()
-        showControls(focusTarget = playPauseButton)
 
         player = ExoPlayer.Builder(this).build().also { exoPlayer ->
             playerView.player = exoPlayer
@@ -154,12 +163,16 @@ class PlayerActivity : Activity() {
                         Toast.LENGTH_LONG,
                     ).show()
                     pendingMediaSwitch = false
+                    showLoading(false)
                     updateQueueButtons()
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_ENDED) {
+                        showLoading(false)
                         handlePlaybackEnded()
+                    } else {
+                        showLoading(playbackState == Player.STATE_BUFFERING || pendingMediaSwitch)
                     }
                     updateProgress()
                     updateQueueButtons()
@@ -180,16 +193,22 @@ class PlayerActivity : Activity() {
                     updateSubtitleButton()
                 }
             })
-            setMedia(
-                exoPlayer = exoPlayer,
-                title = currentTitle,
-                path = remotePath,
-                sourceLanguage = currentSourceLanguage,
-                hasSubtitleResources = currentHasSubtitleResources,
-                url = url,
-                subtitles = subtitleOptions,
-                startPositionMs = startPositionMs,
-            )
+            if (initialUrl.isBlank()) {
+                controlsLayer.visibility = View.GONE
+                prepareQueueItem(playbackIndex, startPositionMs, finishOnFailure = true)
+            } else {
+                showControls(focusTarget = playPauseButton)
+                setMedia(
+                    exoPlayer = exoPlayer,
+                    title = currentTitle,
+                    path = remotePath,
+                    sourceLanguage = currentSourceLanguage,
+                    hasSubtitleResources = currentHasSubtitleResources,
+                    url = initialUrl,
+                    subtitles = subtitleOptions,
+                    startPositionMs = startPositionMs,
+                )
+            }
         }
         controlsHandler.post(updateProgressRunnable)
     }
@@ -852,12 +871,25 @@ class PlayerActivity : Activity() {
     }
 
     private fun playQueueItem(index: Int) {
-        val item = playbackQueue.getOrNull(index) ?: return
         saveProgress()
+        val startPositionMs = playbackQueue.getOrNull(index)
+            ?.remotePath
+            ?.let { progressFor(it).takeIf { position -> position > RESUME_THRESHOLD_MS } }
+            ?: 0L
+        prepareQueueItem(index, startPositionMs, finishOnFailure = false)
+    }
+
+    private fun prepareQueueItem(index: Int, startPositionMs: Long, finishOnFailure: Boolean) {
+        val item = playbackQueue.getOrNull(index) ?: QueueItem(
+            title = currentTitle,
+            remotePath = remotePath,
+            sourceLanguage = currentSourceLanguage,
+            subtitleResources = emptyList(),
+        )
         pendingMediaSwitch = true
         clearPendingSeek()
+        showLoading(true)
         updateQueueButtons()
-        Toast.makeText(this, "正在准备 ${item.title}", Toast.LENGTH_SHORT).show()
         resolverExecutor.execute {
             val result = runCatching {
                 val playbackUrl = AListClient(AListConfig(), prefs).playbackUrlFor(item.remotePath)
@@ -868,7 +900,6 @@ class PlayerActivity : Activity() {
                 pendingMediaSwitch = false
                 result.onSuccess { launch ->
                     playbackIndex = index
-                    val startPositionMs = progressFor(item.remotePath).takeIf { it > RESUME_THRESHOLD_MS } ?: 0L
                     setMedia(
                         exoPlayer = player ?: return@onSuccess,
                         title = item.title,
@@ -881,12 +912,14 @@ class PlayerActivity : Activity() {
                     )
                     showControls()
                 }.onFailure { error ->
+                    showLoading(false)
                     Toast.makeText(
                         this,
                         error.message?.takeIf { it.isNotBlank() } ?: "无法获取播放地址",
                         Toast.LENGTH_LONG,
                     ).show()
                     updateQueueButtons()
+                    if (finishOnFailure) finish()
                 }
             }
         }
@@ -909,6 +942,7 @@ class PlayerActivity : Activity() {
         subtitleOptions = subtitles
         selectedSubtitleIndex = 0
         clearPendingSeek()
+        showLoading(true)
         if (::titleText.isInitialized) titleText.text = title
         exoPlayer.setMediaItem(mediaItem(url))
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -928,6 +962,12 @@ class PlayerActivity : Activity() {
         updateQueueButtons()
         updatePlayPauseButton()
         updateProgress()
+    }
+
+    private fun showLoading(visible: Boolean) {
+        if (!::loadingOverlay.isInitialized) return
+        loadingOverlay.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) loadingOverlay.bringToFront()
     }
 
     private fun handlePlaybackEnded() {

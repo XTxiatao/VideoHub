@@ -47,7 +47,6 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val dataExecutor = Executors.newSingleThreadExecutor()
-    private val playbackExecutor = Executors.newSingleThreadExecutor()
     private val resourceExecutor = Executors.newFixedThreadPool(4)
     private lateinit var prefs: SharedPreferences
     private lateinit var posterGrid: RecyclerView
@@ -68,7 +67,6 @@ class MainActivity : Activity() {
     private var focusedSubscriptionKey: String? = null
     private var seriesScrollPosition: Int = 0
     private var subscriptionScrollPosition: Int = 0
-    private var pendingPlaybackPath: String? = null
     private var lastRefreshMs: Long = 0L
     private var appStartMs: Long = 0L
     private val posterTargets = Collections.newSetFromMap(WeakHashMap<ImageView, Boolean>())
@@ -85,7 +83,6 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         releasePosterBitmaps()
         dataExecutor.shutdownNow()
-        playbackExecutor.shutdownNow()
         resourceExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -307,11 +304,10 @@ class MainActivity : Activity() {
             val focused = view.hasFocus()
             view.setTextColor(getColor(if (active || focused) R.color.text_primary else R.color.text_secondary))
             view.background = tabBackground()
-            view.scaleX = if (active || focused) TAB_ACTIVE_SCALE else 1f
-            view.scaleY = if (active || focused) TAB_ACTIVE_SCALE else 1f
+            view.scaleX = if (focused) TAB_ACTIVE_SCALE else 1f
+            view.scaleY = if (focused) TAB_ACTIVE_SCALE else 1f
             view.translationZ = when {
                 focused -> dp(8).toFloat()
-                active -> dp(4).toFloat()
                 else -> 0f
             }
         }
@@ -1068,7 +1064,7 @@ class MainActivity : Activity() {
             card.meta.text = videoTileMeta(item)
             card.duration.text = formatVideoTileDuration(item.durationSeconds)
             card.duration.visibility = if (item.durationSeconds > 0L) View.VISIBLE else View.GONE
-            card.progress.visibility = if (pendingPlaybackPath == item.remotePath) View.VISIBLE else View.GONE
+            card.progress.visibility = View.GONE
             applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground()
@@ -1237,82 +1233,35 @@ class MainActivity : Activity() {
             return
         }
         val playbackQueue = playbackQueueFor(item)
-        setPendingPlayback(item.remotePath)
-        playbackExecutor.execute {
-            val result = runCatching {
-                val playbackUrl = AListClient(AListConfig(), prefs).playbackUrlFor(item.remotePath)
-                PlaybackLaunch(
-                    playbackUrl = playbackUrl,
-                    subtitles = sortSubtitlesForSelection(cachedSubtitles(item.subtitleResources)),
+        status.text = libraryStatus()
+        releasePosterBitmaps()
+        startActivity(
+            Intent(this, PlayerActivity::class.java)
+                .putExtra(PlayerActivity.EXTRA_TITLE, item.title)
+                .putExtra(PlayerActivity.EXTRA_REMOTE_PATH, item.remotePath)
+                .putExtra(
+                    PlayerActivity.EXTRA_START_POSITION_MS,
+                    if (fromBeginning) 0L else progressFor(item).positionMs,
                 )
-            }
-            mainHandler.post {
-                setPendingPlayback(null)
-                result.onSuccess { launch ->
-                    status.text = libraryStatus()
-                    releasePosterBitmaps()
-                    startActivity(
-                        Intent(this, PlayerActivity::class.java)
-                            .putExtra(PlayerActivity.EXTRA_TITLE, item.title)
-                            .putExtra(PlayerActivity.EXTRA_URL, launch.playbackUrl)
-                            .putExtra(PlayerActivity.EXTRA_REMOTE_PATH, item.remotePath)
-                            .putExtra(
-                                PlayerActivity.EXTRA_START_POSITION_MS,
-                                if (fromBeginning) 0L else progressFor(item).positionMs,
-                            )
-                            .putStringArrayListExtra(
-                                PlayerActivity.EXTRA_SUBTITLE_URIS,
-                                ArrayList(launch.subtitles.map { it.uri }),
-                            )
-                            .putStringArrayListExtra(
-                                PlayerActivity.EXTRA_SUBTITLE_LABELS,
-                                ArrayList(launch.subtitles.map { it.label }),
-                            )
-                            .putStringArrayListExtra(
-                                PlayerActivity.EXTRA_SUBTITLE_LANGUAGES,
-                                ArrayList(launch.subtitles.map { it.language }),
-                            )
-                            .putStringArrayListExtra(
-                                PlayerActivity.EXTRA_SUBTITLE_EXTENSIONS,
-                                ArrayList(launch.subtitles.map { it.extension }),
-                            )
-                            .putExtra(PlayerActivity.EXTRA_SOURCE_LANGUAGE, item.sourceLanguage)
-                            .putExtra(PlayerActivity.EXTRA_HAS_SUBTITLE_RESOURCES, item.subtitleResources.isNotEmpty())
-                            .putStringArrayListExtra(
-                                PlayerActivity.EXTRA_QUEUE_TITLES,
-                                ArrayList(playbackQueue.map { it.title }),
-                            )
-                            .putStringArrayListExtra(
-                                PlayerActivity.EXTRA_QUEUE_REMOTE_PATHS,
-                                ArrayList(playbackQueue.map { it.remotePath }),
-                            )
-                            .putStringArrayListExtra(
-                                PlayerActivity.EXTRA_QUEUE_SOURCE_LANGUAGES,
-                                ArrayList(playbackQueue.map { it.sourceLanguage }),
-                            )
-                            .putStringArrayListExtra(
-                                PlayerActivity.EXTRA_QUEUE_SUBTITLE_RESOURCES,
-                                ArrayList(playbackQueue.map { subtitleResourcesToJson(it.subtitleResources).toString() }),
-                            ),
-                    )
-                }.onFailure { error ->
-                    Log.e(TAG, "Failed to start playback path=${item.remotePath}", error)
-                    status.text = "播放准备失败"
-                    Toast.makeText(
-                        this,
-                        error.message?.takeIf { it.isNotBlank() } ?: "无法获取播放地址",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-            }
-        }
-    }
-
-    private fun setPendingPlayback(remotePath: String?) {
-        val previous = pendingPlaybackPath
-        pendingPlaybackPath = remotePath
-        episodeAdapter.notifyPlaybackPendingChanged(previous)
-        episodeAdapter.notifyPlaybackPendingChanged(remotePath)
+                .putExtra(PlayerActivity.EXTRA_SOURCE_LANGUAGE, item.sourceLanguage)
+                .putExtra(PlayerActivity.EXTRA_HAS_SUBTITLE_RESOURCES, item.subtitleResources.isNotEmpty())
+                .putStringArrayListExtra(
+                    PlayerActivity.EXTRA_QUEUE_TITLES,
+                    ArrayList(playbackQueue.map { it.title }),
+                )
+                .putStringArrayListExtra(
+                    PlayerActivity.EXTRA_QUEUE_REMOTE_PATHS,
+                    ArrayList(playbackQueue.map { it.remotePath }),
+                )
+                .putStringArrayListExtra(
+                    PlayerActivity.EXTRA_QUEUE_SOURCE_LANGUAGES,
+                    ArrayList(playbackQueue.map { it.sourceLanguage }),
+                )
+                .putStringArrayListExtra(
+                    PlayerActivity.EXTRA_QUEUE_SUBTITLE_RESOURCES,
+                    ArrayList(playbackQueue.map { subtitleResourcesToJson(it.subtitleResources).toString() }),
+                ),
+        )
     }
 
     private fun playbackQueueFor(item: VideoItem): List<VideoItem> {
