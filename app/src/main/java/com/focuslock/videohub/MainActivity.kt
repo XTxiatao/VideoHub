@@ -136,17 +136,23 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(getColor(R.color.surface_dark))
             setPadding(dp(42), dp(28), dp(42), dp(24))
+            clipChildren = false
+            clipToPadding = false
         }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
         }
         root.addView(header)
 
         tabsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
         }
         header.addView(tabsRow, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         ContentTab.values().forEach { tab ->
@@ -169,9 +175,19 @@ class MainActivity : Activity() {
         seriesAdapter = SeriesAdapter()
         episodeAdapter = EpisodeAdapter()
         subscriptionAdapter = SubscriptionAdapter()
-        posterGrid = RecyclerView(this).apply {
+        posterGrid = object : RecyclerView(this) {
+            override fun focusSearch(focused: View?, direction: Int): View? {
+                val next = super.focusSearch(focused, direction)
+                return if (shouldKeepGridFocusAtBoundary(this, focused, direction)) {
+                    focused ?: this
+                } else {
+                    next
+                }
+            }
+        }.apply {
             clipToPadding = false
-            setPadding(dp(18), dp(18), dp(18), dp(8))
+            clipChildren = false
+            setPadding(dp(36), dp(24), dp(36), dp(24))
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             isFocusable = false
             itemAnimator = null
@@ -201,6 +217,8 @@ class MainActivity : Activity() {
         }
 
         val contentFrame = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             addView(posterGrid, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -317,6 +335,27 @@ class MainActivity : Activity() {
                 adapterPosition % spanCount == spanCount - 1 || adapterPosition == itemCount - 1
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> adapterPosition + spanCount >= itemCount
+            else -> false
+        }
+    }
+
+    private fun shouldKeepGridFocusAtBoundary(
+        recyclerView: RecyclerView,
+        focused: View?,
+        direction: Int,
+    ): Boolean {
+        if (focused == null) return false
+        val itemView = recyclerView.findContainingItemView(focused) ?: return false
+        val adapterPosition = recyclerView.getChildAdapterPosition(itemView)
+        if (adapterPosition == RecyclerView.NO_POSITION) return false
+        val spanCount = (recyclerView.layoutManager as? GridLayoutManager)?.spanCount ?: POSTER_GRID_COLUMNS
+        val itemCount = recyclerView.adapter?.itemCount ?: return false
+        if (itemCount <= 0) return false
+
+        return when (direction) {
+            View.FOCUS_LEFT -> adapterPosition % spanCount == 0
+            View.FOCUS_RIGHT -> adapterPosition % spanCount == spanCount - 1 || adapterPosition == itemCount - 1
+            View.FOCUS_DOWN -> adapterPosition + spanCount >= itemCount
             else -> false
         }
     }
@@ -760,8 +799,8 @@ class MainActivity : Activity() {
             card.root.nextFocusUpId = selectedTabViewId()
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
-                view.scaleX = if (hasFocus) 1.025f else 1f
-                view.scaleY = if (hasFocus) 1.025f else 1f
+                view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
+                view.scaleY = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 if (hasFocus) {
                     focusedSeriesKey = series.key
                     status.text = "${series.title} · ${collectionMeta(series)}"
@@ -832,8 +871,8 @@ class MainActivity : Activity() {
             card.root.nextFocusUpId = selectedTabViewId()
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
-                view.scaleX = if (hasFocus) 1.025f else 1f
-                view.scaleY = if (hasFocus) 1.025f else 1f
+                view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
+                view.scaleY = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 if (hasFocus) {
                     focusedSubscriptionKey = subscription.key
                     status.text = "${subscription.title} · ${sourceGroupMeta(subscription)}"
@@ -911,8 +950,8 @@ class MainActivity : Activity() {
             card.root.nextFocusUpId = selectedTabViewId()
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
-                view.scaleX = if (hasFocus) 1.025f else 1f
-                view.scaleY = if (hasFocus) 1.025f else 1f
+                view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
+                view.scaleY = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 if (hasFocus) {
                     focusedItem = item
                     status.text = "OK 播放 · ${videoTileMeta(item)}"
@@ -2471,7 +2510,8 @@ class MainActivity : Activity() {
         private const val RESUME_THRESHOLD_MS = 30L * 1000
         private const val POSTER_GRID_COLUMNS = 3
         private const val EPISODE_GRID_COLUMNS = 3
-        private const val TAB_ACTIVE_SCALE = 1.08f
+        private const val TAB_ACTIVE_SCALE = 1.10f
+        private const val CARD_FOCUSED_SCALE = 1.10f
         private const val VIEW_TYPE_SERIES = 1
         private const val VIEW_TYPE_EPISODE = 2
         private const val VIEW_TYPE_SUBSCRIPTION = 3
