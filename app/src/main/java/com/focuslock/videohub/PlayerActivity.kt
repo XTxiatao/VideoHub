@@ -1,6 +1,7 @@
 package com.focuslock.videohub
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.res.ColorStateList
 import android.content.SharedPreferences
 import android.graphics.Color
@@ -65,6 +66,7 @@ class PlayerActivity : Activity() {
     private lateinit var loopModeButton: ImageButton
     private lateinit var previousButton: ImageButton
     private lateinit var nextButton: ImageButton
+    private lateinit var settingsButton: ImageButton
     private lateinit var progressBar: SeekBar
     private lateinit var timeText: TextView
     private val controlsHandler = Handler(Looper.getMainLooper())
@@ -72,8 +74,11 @@ class PlayerActivity : Activity() {
     private val playbackSpeedOptions = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
     private val hideControlsRunnable = Runnable { hideControls() }
     private val commitSeekRunnable = Runnable { commitPendingSeek(showControlsAfter = true) }
+    private val timedStopRunnable = Runnable { stopPlaybackFromEndMode() }
     private var isUserSeeking: Boolean = false
     private var pendingSeekPositionMs: Long = C.TIME_UNSET
+    private var endMode: PlaybackEndMode = PlaybackEndMode.NONE
+    private var timedStopAtMs: Long = 0L
     private val updateProgressRunnable = object : Runnable {
         override fun run() {
             updateProgress()
@@ -93,6 +98,7 @@ class PlayerActivity : Activity() {
             getSharedPreferences(PLAYBACK_PREFS_NAME, MODE_PRIVATE)
                 .getString(KEY_LOOP_MODE, PlaybackLoopMode.SEQUENTIAL.storageValue),
         )
+        restoreEndMode()
         val startPositionMs = intent.getLongExtra(EXTRA_START_POSITION_MS, 0L)
         if (remotePath.isBlank()) {
             Toast.makeText(this, "缺少 AList 路径，无法播放", Toast.LENGTH_LONG).show()
@@ -150,6 +156,8 @@ class PlayerActivity : Activity() {
         updateSubtitleButton()
         updateLoopModeButton()
         updateQueueButtons()
+        updateSettingsButton()
+        scheduleTimedStopIfNeeded()
 
         player = ExoPlayer.Builder(this).build().also { exoPlayer ->
             playerView.player = exoPlayer
@@ -482,6 +490,16 @@ class PlayerActivity : Activity() {
                     }
                 }
                 addView(nextButton, controlLayoutParams())
+
+                settingsButton = controlIconButton(
+                    icon = android.R.drawable.ic_menu_manage,
+                    description = "播放设置",
+                ).apply {
+                    setOnClickListener {
+                        showPlaybackSettingsDialog()
+                    }
+                }
+                addView(settingsButton, controlLayoutParams())
                 configureBottomControlFocus()
             }
             addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(76)))
@@ -545,6 +563,7 @@ class PlayerActivity : Activity() {
             subtitleButton?.let { add(it) }
             if (::previousButton.isInitialized) add(previousButton)
             if (::nextButton.isInitialized) add(nextButton)
+            if (::settingsButton.isInitialized) add(settingsButton)
         }
 
     private fun handleFocusedControlKey(focused: View, keyCode: Int, event: KeyEvent?): Boolean {
@@ -828,8 +847,13 @@ class PlayerActivity : Activity() {
     }
 
     private fun cyclePlaybackLoopMode() {
-        val currentIndex = PlaybackLoopMode.entries.indexOf(playbackLoopMode).coerceAtLeast(0)
-        setPlaybackLoopMode(PlaybackLoopMode.entries[(currentIndex + 1) % PlaybackLoopMode.entries.size])
+        setPlaybackLoopMode(
+            if (playbackLoopMode == PlaybackLoopMode.SEQUENTIAL) {
+                PlaybackLoopMode.LIST_LOOP
+            } else {
+                PlaybackLoopMode.SEQUENTIAL
+            },
+        )
     }
 
     private fun setPlaybackLoopMode(mode: PlaybackLoopMode) {
@@ -840,9 +864,140 @@ class PlayerActivity : Activity() {
             .apply()
         player?.let(::applyLoopMode)
         updateLoopModeButton()
+        updateSettingsButton()
         updateQueueButtons()
         Toast.makeText(this, "循环模式 ${mode.label}", Toast.LENGTH_SHORT).show()
     }
+
+    private fun showPlaybackSettingsDialog() {
+        showControls(autoHide = false, focusTarget = settingsButton)
+        val dialog = Dialog(this).apply {
+            window?.setBackgroundDrawableResource(android.R.color.transparent)
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(28), dp(24), dp(28), dp(24))
+            background = getDrawable(R.drawable.player_control_button_background)
+        }
+        panel.addView(
+            TextView(this).apply {
+                text = "定时结束"
+                setTextColor(Color.WHITE)
+                textSize = 22f
+                setShadowLayer(2f, 1f, 1f, Color.BLACK)
+                gravity = Gravity.CENTER_VERTICAL
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)),
+        )
+        val options = listOf(
+            EndModeOption("当前视频结束停止", PlaybackEndMode.CURRENT_VIDEO_STOP),
+            EndModeOption("列表结束停止", PlaybackEndMode.LIST_END_STOP),
+            EndModeOption("30 分钟后停止", PlaybackEndMode.TIMED_STOP, 30),
+            EndModeOption("1 小时后停止", PlaybackEndMode.TIMED_STOP, 60),
+            EndModeOption("2 小时后停止", PlaybackEndMode.TIMED_STOP, 120),
+        )
+        options.forEachIndexed { index, option ->
+            val available = option.mode != PlaybackEndMode.LIST_END_STOP ||
+                playbackLoopMode == PlaybackLoopMode.SEQUENTIAL
+            panel.addView(
+                settingsOptionView(option, available) {
+                    if (!available) {
+                        Toast.makeText(this, "列表结束停止只对顺序播放生效", Toast.LENGTH_SHORT).show()
+                        return@settingsOptionView
+                    }
+                    applyEndModeOption(option)
+                    dialog.dismiss()
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)).apply {
+                    topMargin = if (index == 0) dp(16) else dp(8)
+                },
+            )
+        }
+        dialog.setContentView(panel)
+        dialog.setOnDismissListener {
+            showControls(autoHide = false, focusTarget = settingsButton)
+        }
+        dialog.show()
+        dialog.window?.setLayout(dp(420), ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
+    private fun settingsOptionView(
+        option: EndModeOption,
+        available: Boolean,
+        onSelected: () -> Unit,
+    ): TextView =
+        TextView(this).apply {
+            id = View.generateViewId()
+            text = option.label
+            contentDescription = option.label
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), 0, dp(18), 0)
+            setTextColor(if (available) Color.WHITE else Color.rgb(145, 145, 145))
+            textSize = 18f
+            setShadowLayer(2f, 1f, 1f, Color.BLACK)
+            background = getDrawable(R.drawable.player_control_button_background)
+            isFocusable = true
+            isClickable = true
+            alpha = if (isCurrentEndModeOption(option)) 1f else if (available) 0.86f else 0.45f
+            setOnClickListener { onSelected() }
+            setOnFocusChangeListener { view, hasFocus ->
+                view.animate()
+                    .scaleX(if (hasFocus) 1.08f else 1f)
+                    .scaleY(if (hasFocus) 1.08f else 1f)
+                    .setDuration(120L)
+                    .start()
+            }
+        }
+
+    private fun applyEndModeOption(option: EndModeOption) {
+        endMode = option.mode
+        timedStopAtMs = if (option.mode == PlaybackEndMode.TIMED_STOP) {
+            System.currentTimeMillis() + option.minutes * 60_000L
+        } else {
+            0L
+        }
+        getSharedPreferences(PLAYBACK_PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_END_MODE, endMode.storageValue)
+            .putLong(KEY_TIMED_STOP_AT_MS, timedStopAtMs)
+            .apply()
+        scheduleTimedStopIfNeeded()
+        updateSettingsButton()
+        Toast.makeText(this, option.label, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun restoreEndMode() {
+        val playbackPrefs = getSharedPreferences(PLAYBACK_PREFS_NAME, MODE_PRIVATE)
+        endMode = PlaybackEndMode.fromStorageValue(playbackPrefs.getString(KEY_END_MODE, null))
+        timedStopAtMs = playbackPrefs.getLong(KEY_TIMED_STOP_AT_MS, 0L)
+        if (endMode == PlaybackEndMode.TIMED_STOP && timedStopAtMs <= System.currentTimeMillis()) {
+            endMode = PlaybackEndMode.NONE
+            timedStopAtMs = 0L
+            playbackPrefs.edit()
+                .remove(KEY_END_MODE)
+                .remove(KEY_TIMED_STOP_AT_MS)
+                .apply()
+        }
+    }
+
+    private fun scheduleTimedStopIfNeeded() {
+        controlsHandler.removeCallbacks(timedStopRunnable)
+        if (endMode != PlaybackEndMode.TIMED_STOP || timedStopAtMs <= 0L) return
+        val delayMs = timedStopAtMs - System.currentTimeMillis()
+        if (delayMs <= 0L) {
+            stopPlaybackFromEndMode()
+        } else {
+            controlsHandler.postDelayed(timedStopRunnable, delayMs)
+        }
+    }
+
+    private fun isCurrentEndModeOption(option: EndModeOption): Boolean =
+        when (option.mode) {
+            PlaybackEndMode.TIMED_STOP -> endMode == PlaybackEndMode.TIMED_STOP &&
+                timedStopAtMs > System.currentTimeMillis() &&
+                kotlin.math.abs((timedStopAtMs - System.currentTimeMillis()) - option.minutes * 60_000L) < 60_000L
+            else -> endMode == option.mode
+        }
 
     private fun applyLoopMode(exoPlayer: ExoPlayer) {
         exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
@@ -973,11 +1128,14 @@ class PlayerActivity : Activity() {
     private fun handlePlaybackEnded() {
         if (pendingMediaSwitch) return
         saveProgress(markWatched = true)
+        if (endMode == PlaybackEndMode.CURRENT_VIDEO_STOP) {
+            stopPlaybackFromEndMode()
+            return
+        }
         when (playbackLoopMode) {
-            PlaybackLoopMode.SINGLE_EXIT -> exitPlaybackAfterEnded()
             PlaybackLoopMode.LIST_LOOP -> {
                 when {
-                    playbackQueue.isEmpty() -> exitPlaybackAfterEnded()
+                    playbackQueue.isEmpty() -> stopPlaybackFromEndMode()
                     playbackIndex in 0 until playbackQueue.lastIndex -> playQueueItem(playbackIndex + 1)
                     playbackQueue.size > 1 -> playQueueItem(0)
                     else -> player?.let { exoPlayer ->
@@ -990,13 +1148,13 @@ class PlayerActivity : Activity() {
                 if (playbackIndex >= 0 && playbackIndex < playbackQueue.lastIndex) {
                     playQueueItem(playbackIndex + 1)
                 } else {
-                    exitPlaybackAfterEnded()
+                    stopPlaybackFromEndMode()
                 }
             }
         }
     }
 
-    private fun exitPlaybackAfterEnded() {
+    private fun stopPlaybackFromEndMode() {
         playerView.keepScreenOn = false
         window.decorView.keepScreenOn = false
         player?.pause()
@@ -1089,6 +1247,20 @@ class PlayerActivity : Activity() {
         loopModeButton.isEnabled = true
         loopModeButton.isFocusable = true
         loopModeButton.alpha = 1f
+    }
+
+    private fun updateSettingsButton() {
+        if (!::settingsButton.isInitialized) return
+        settingsButton.setImageResource(android.R.drawable.ic_menu_manage)
+        settingsButton.contentDescription = when (endMode) {
+            PlaybackEndMode.NONE -> "播放设置"
+            PlaybackEndMode.CURRENT_VIDEO_STOP -> "播放设置，当前视频结束停止"
+            PlaybackEndMode.LIST_END_STOP -> "播放设置，列表结束停止"
+            PlaybackEndMode.TIMED_STOP -> "播放设置，定时停止"
+        }
+        settingsButton.isEnabled = true
+        settingsButton.isFocusable = true
+        settingsButton.alpha = if (endMode == PlaybackEndMode.NONE) 0.82f else 1f
     }
 
     private fun updateQueueButtons(displayPositionMs: Long = player?.currentPosition ?: 0L) {
@@ -1472,7 +1644,6 @@ class PlayerActivity : Activity() {
         when (mode) {
             PlaybackLoopMode.SEQUENTIAL -> R.drawable.ic_sequence_playback
             PlaybackLoopMode.LIST_LOOP -> R.drawable.ic_repeat
-            PlaybackLoopMode.SINGLE_EXIT -> R.drawable.ic_play_once_stop
         }
 
     private fun String.sha256(): String =
@@ -1522,14 +1693,31 @@ class PlayerActivity : Activity() {
         val subtitles: List<SubtitleFile>,
     )
 
+    private data class EndModeOption(
+        val label: String,
+        val mode: PlaybackEndMode,
+        val minutes: Long = 0L,
+    )
+
     private enum class PlaybackLoopMode(val storageValue: String, val label: String) {
         SEQUENTIAL("sequential", "顺序播放"),
-        LIST_LOOP("list_loop", "列表循环"),
-        SINGLE_EXIT("single_exit", "播完停止");
+        LIST_LOOP("list_loop", "循环播放");
 
         companion object {
             fun fromStorageValue(value: String?): PlaybackLoopMode =
                 entries.firstOrNull { it.storageValue == value } ?: SEQUENTIAL
+        }
+    }
+
+    private enum class PlaybackEndMode(val storageValue: String) {
+        NONE("none"),
+        CURRENT_VIDEO_STOP("current_video_stop"),
+        LIST_END_STOP("list_end_stop"),
+        TIMED_STOP("timed_stop");
+
+        companion object {
+            fun fromStorageValue(value: String?): PlaybackEndMode =
+                entries.firstOrNull { it.storageValue == value } ?: NONE
         }
     }
 
@@ -1667,5 +1855,7 @@ class PlayerActivity : Activity() {
         private const val PREF_ALIST_TOKEN = "alist_token"
         private const val PLAYBACK_PREFS_NAME = "video_playback_preferences"
         private const val KEY_LOOP_MODE = "loop_mode"
+        private const val KEY_END_MODE = "end_mode"
+        private const val KEY_TIMED_STOP_AT_MS = "timed_stop_at_ms"
     }
 }
