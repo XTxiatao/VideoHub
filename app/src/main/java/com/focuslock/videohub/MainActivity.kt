@@ -899,6 +899,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "缺少 AList 路径，无法播放", Toast.LENGTH_SHORT).show()
             return
         }
+        val playbackQueue = playbackQueueFor(item)
         setPendingPlayback(item.remotePath)
         playbackExecutor.execute {
             val result = runCatching {
@@ -934,6 +935,18 @@ class MainActivity : Activity() {
                             .putStringArrayListExtra(
                                 PlayerActivity.EXTRA_SUBTITLE_EXTENSIONS,
                                 ArrayList(launch.subtitles.map { it.extension }),
+                            )
+                            .putStringArrayListExtra(
+                                PlayerActivity.EXTRA_QUEUE_TITLES,
+                                ArrayList(playbackQueue.map { it.title }),
+                            )
+                            .putStringArrayListExtra(
+                                PlayerActivity.EXTRA_QUEUE_REMOTE_PATHS,
+                                ArrayList(playbackQueue.map { it.remotePath }),
+                            )
+                            .putStringArrayListExtra(
+                                PlayerActivity.EXTRA_QUEUE_SUBTITLE_RESOURCES,
+                                ArrayList(playbackQueue.map { JSONArray(it.subtitleResources).toString() }),
                             ),
                     )
                 }.onFailure { error ->
@@ -954,6 +967,20 @@ class MainActivity : Activity() {
         pendingPlaybackPath = remotePath
         episodeAdapter.notifyPlaybackPendingChanged(previous)
         episodeAdapter.notifyPlaybackPendingChanged(remotePath)
+    }
+
+    private fun playbackQueueFor(item: VideoItem): List<VideoItem> {
+        val candidates = when {
+            currentSeries != null -> currentSeries?.items.orEmpty()
+            selectedTab == ContentTab.RECENT -> recentPlaybackItems()
+            selectedTab == ContentTab.SUBSCRIPTIONS && selectedSubscription != null ->
+                selectedSubscription?.series.orEmpty().flatMap { it.items }
+            else -> library.items
+        }
+        val queue = candidates
+            .filter { it.remotePath.isNotBlank() }
+            .distinctBy { it.remotePath }
+        return if (queue.any { it.remotePath == item.remotePath }) queue else listOf(item)
     }
 
     private fun readVideoItems(dbFile: File, limit: Int? = null): List<VideoItem> {
