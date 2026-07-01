@@ -1472,7 +1472,7 @@ class PlayerActivity : Activity() {
         when (mode) {
             PlaybackLoopMode.SEQUENTIAL -> R.drawable.ic_sequence_playback
             PlaybackLoopMode.LIST_LOOP -> R.drawable.ic_repeat
-            PlaybackLoopMode.SINGLE_EXIT -> R.drawable.ic_repeat_one
+            PlaybackLoopMode.SINGLE_EXIT -> R.drawable.ic_play_once_stop
         }
 
     private fun String.sha256(): String =
@@ -1525,7 +1525,7 @@ class PlayerActivity : Activity() {
     private enum class PlaybackLoopMode(val storageValue: String, val label: String) {
         SEQUENTIAL("sequential", "顺序播放"),
         LIST_LOOP("list_loop", "列表循环"),
-        SINGLE_EXIT("single_exit", "单视频播完退出");
+        SINGLE_EXIT("single_exit", "播完停止");
 
         companion object {
             fun fromStorageValue(value: String?): PlaybackLoopMode =
