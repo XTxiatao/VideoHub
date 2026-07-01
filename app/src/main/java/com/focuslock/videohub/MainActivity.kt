@@ -101,7 +101,7 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && handleGridBoundaryKey(event.keyCode)) {
+        if (event.action == KeyEvent.ACTION_DOWN && handleGridNavigationKey(event.keyCode)) {
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -340,7 +340,7 @@ class MainActivity : Activity() {
         card.nextFocusDownId = if (adapterPosition + spanCount >= itemCount) card.id else View.NO_ID
     }
 
-    private fun handleGridBoundaryKey(keyCode: Int): Boolean {
+    private fun handleGridNavigationKey(keyCode: Int): Boolean {
         if (!::posterGrid.isInitialized || posterGrid.visibility != View.VISIBLE) return false
         if (keyCode !in GRID_NAVIGATION_KEYS) return false
         val focused = currentFocus ?: return false
@@ -355,16 +355,27 @@ class MainActivity : Activity() {
             KeyEvent.KEYCODE_DPAD_UP -> {
                 if (adapterPosition < spanCount) {
                     focusSelectedTab()
-                    true
                 } else {
-                    false
+                    focusGridPosition(adapterPosition - spanCount)
                 }
+                true
             }
-            KeyEvent.KEYCODE_DPAD_LEFT -> adapterPosition % spanCount == 0
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                val target = if (adapterPosition % spanCount == 0) adapterPosition else adapterPosition - 1
+                focusGridPosition(target)
+                true
+            }
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                adapterPosition % spanCount == spanCount - 1 || adapterPosition == itemCount - 1
+                val atRowEnd = adapterPosition % spanCount == spanCount - 1
+                val target = if (atRowEnd || adapterPosition == itemCount - 1) adapterPosition else adapterPosition + 1
+                focusGridPosition(target)
+                true
             }
-            KeyEvent.KEYCODE_DPAD_DOWN -> adapterPosition + spanCount >= itemCount
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                val target = adapterPosition + spanCount
+                focusGridPosition(if (target < itemCount) target else adapterPosition)
+                true
+            }
             else -> false
         }
     }
@@ -380,17 +391,58 @@ class MainActivity : Activity() {
             KeyEvent.KEYCODE_DPAD_UP -> {
                 if (adapterPosition < spanCount) {
                     focusSelectedTab()
-                    true
                 } else {
-                    false
+                    focusGridPosition(adapterPosition - spanCount)
                 }
+                true
             }
-            KeyEvent.KEYCODE_DPAD_LEFT -> adapterPosition % spanCount == 0
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                val target = if (adapterPosition % spanCount == 0) adapterPosition else adapterPosition - 1
+                focusGridPosition(target)
+                true
+            }
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                adapterPosition % spanCount == spanCount - 1 || adapterPosition == itemCount - 1
+                val atRowEnd = adapterPosition % spanCount == spanCount - 1
+                val target = if (atRowEnd || adapterPosition == itemCount - 1) adapterPosition else adapterPosition + 1
+                focusGridPosition(target)
+                true
             }
-            KeyEvent.KEYCODE_DPAD_DOWN -> adapterPosition + spanCount >= itemCount
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                val target = adapterPosition + spanCount
+                focusGridPosition(if (target < itemCount) target else adapterPosition)
+                true
+            }
             else -> false
+        }
+    }
+
+    private fun focusGridPosition(adapterPosition: Int) {
+        val itemCount = posterGrid.adapter?.itemCount ?: return
+        if (itemCount <= 0) return
+        val target = adapterPosition.coerceIn(0, itemCount - 1)
+        val holder = posterGrid.findViewHolderForAdapterPosition(target)
+        if (holder != null) {
+            holder.itemView.requestFocus()
+            holder.itemView.requestRectangleOnScreen(
+                android.graphics.Rect(0, 0, holder.itemView.width, holder.itemView.height),
+                false,
+            )
+            return
+        }
+        (posterGrid.layoutManager as? GridLayoutManager)
+            ?.scrollToPositionWithOffset(target, posterGrid.paddingTop)
+            ?: posterGrid.scrollToPosition(target)
+        posterGrid.post {
+            val boundHolder = posterGrid.findViewHolderForAdapterPosition(target)
+            if (boundHolder != null) {
+                boundHolder.itemView.requestFocus()
+                boundHolder.itemView.requestRectangleOnScreen(
+                    android.graphics.Rect(0, 0, boundHolder.itemView.width, boundHolder.itemView.height),
+                    false,
+                )
+            } else {
+                posterGrid.post { focusChildAt(target) }
+            }
         }
     }
 
