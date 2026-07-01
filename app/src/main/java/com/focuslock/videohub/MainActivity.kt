@@ -272,7 +272,9 @@ class MainActivity : Activity() {
             val active = tab == selectedTab
             val focused = view.hasFocus()
             view.setTextColor(getColor(if (active || focused) R.color.text_primary else R.color.text_secondary))
-            view.background = tabBackground(focused)
+            view.background = tabBackground(active, focused)
+            view.scaleX = if (active || focused) TAB_ACTIVE_SCALE else 1f
+            view.scaleY = if (active || focused) TAB_ACTIVE_SCALE else 1f
         }
     }
 
@@ -295,12 +297,28 @@ class MainActivity : Activity() {
         tabViewIds[selectedTab] ?: View.NO_ID
 
     private fun handleCardNavigationKey(adapterPosition: Int, keyCode: Int, event: KeyEvent): Boolean {
-        if (event.action != KeyEvent.ACTION_DOWN || keyCode != KeyEvent.KEYCODE_DPAD_UP) return false
+        if (event.action != KeyEvent.ACTION_DOWN) return false
         if (adapterPosition == RecyclerView.NO_POSITION) return false
         val spanCount = (posterGrid.layoutManager as? GridLayoutManager)?.spanCount ?: POSTER_GRID_COLUMNS
-        if (adapterPosition >= spanCount) return false
-        focusSelectedTab()
-        return true
+        val itemCount = posterGrid.adapter?.itemCount ?: return false
+        if (itemCount <= 0) return false
+
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                if (adapterPosition < spanCount) {
+                    focusSelectedTab()
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> adapterPosition % spanCount == 0
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                adapterPosition % spanCount == spanCount - 1 || adapterPosition == itemCount - 1
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> adapterPosition + spanCount >= itemCount
+            else -> false
+        }
     }
 
     private fun loadVideoWall() {
@@ -905,8 +923,10 @@ class MainActivity : Activity() {
             }
             card.root.setOnKeyListener { _, keyCode, event ->
                 if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                if (handleCardNavigationKey(bindingAdapterPosition, keyCode, event)) {
+                    return@setOnKeyListener true
+                }
                 when (keyCode) {
-                    KeyEvent.KEYCODE_DPAD_UP -> handleCardNavigationKey(bindingAdapterPosition, keyCode, event)
                     KeyEvent.KEYCODE_MEDIA_PLAY,
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                     KeyEvent.KEYCODE_BUTTON_R1 -> {
@@ -2050,11 +2070,11 @@ class MainActivity : Activity() {
             if (focused) setStroke(dp(3), getColor(R.color.accent_green))
         }
 
-    private fun tabBackground(active: Boolean): GradientDrawable =
+    private fun tabBackground(active: Boolean, focused: Boolean): GradientDrawable =
         GradientDrawable().apply {
             cornerRadius = dp(8).toFloat()
             setColor(getColor(if (active) R.color.surface_panel_focused else R.color.surface_panel))
-            if (active) setStroke(dp(1), getColor(R.color.accent_green))
+            if (focused) setStroke(dp(2), getColor(R.color.accent_green))
         }
 
     private fun formatDuration(seconds: Long): String {
@@ -2451,6 +2471,7 @@ class MainActivity : Activity() {
         private const val RESUME_THRESHOLD_MS = 30L * 1000
         private const val POSTER_GRID_COLUMNS = 3
         private const val EPISODE_GRID_COLUMNS = 3
+        private const val TAB_ACTIVE_SCALE = 1.08f
         private const val VIEW_TYPE_SERIES = 1
         private const val VIEW_TYPE_EPISODE = 2
         private const val VIEW_TYPE_SUBSCRIPTION = 3
