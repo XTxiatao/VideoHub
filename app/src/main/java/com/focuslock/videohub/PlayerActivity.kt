@@ -26,6 +26,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -182,6 +183,9 @@ class PlayerActivity : Activity() {
                         handlePlaybackEnded()
                     } else {
                         showLoading(playbackState == Player.STATE_BUFFERING || pendingMediaSwitch)
+                        if (playbackState == Player.STATE_READY) {
+                            applySelectedPlaybackSpeed(this@PlayerActivity.player)
+                        }
                     }
                     updateProgress()
                     updateQueueButtons()
@@ -198,8 +202,13 @@ class PlayerActivity : Activity() {
                 }
 
                 override fun onTracksChanged(tracks: Tracks) {
-                    applySubtitleSelection(showToast = false)
+                    applySubtitleSelection()
                     updateSubtitleButton()
+                }
+
+                override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                    updateSelectedPlaybackSpeedFromPlayer(playbackParameters.speed)
+                    updateSpeedButton()
                 }
             })
             if (initialUrl.isBlank()) {
@@ -840,14 +849,14 @@ class PlayerActivity : Activity() {
     private fun cyclePlaybackSpeed() {
         val exoPlayer = player ?: return
         selectedPlaybackSpeedIndex = (selectedPlaybackSpeedIndex + 1) % playbackSpeedOptions.size
-        val next = playbackSpeedOptions[selectedPlaybackSpeedIndex]
         applySelectedPlaybackSpeed(exoPlayer)
         updateSpeedButton()
-        Toast.makeText(this, "播放速度 ${speedLabel(next)}", Toast.LENGTH_SHORT).show()
     }
 
-    private fun applySelectedPlaybackSpeed(exoPlayer: ExoPlayer) {
-        exoPlayer.setPlaybackSpeed(playbackSpeedOptions[selectedPlaybackSpeedIndex])
+    private fun applySelectedPlaybackSpeed(exoPlayer: ExoPlayer?) {
+        exoPlayer ?: return
+        val speed = playbackSpeedOptions[selectedPlaybackSpeedIndex]
+        exoPlayer.playbackParameters = PlaybackParameters(speed, 1f)
     }
 
     private fun cyclePlaybackLoopMode() {
@@ -870,7 +879,6 @@ class PlayerActivity : Activity() {
         updateLoopModeButton()
         updateSettingsButton()
         updateQueueButtons()
-        Toast.makeText(this, "循环模式 ${mode.label}", Toast.LENGTH_SHORT).show()
     }
 
     private fun showPlaybackSettingsDialog() {
@@ -913,7 +921,6 @@ class PlayerActivity : Activity() {
                 playbackLoopMode == PlaybackLoopMode.SEQUENTIAL
             val optionView = settingsOptionView(option, available) {
                 if (!available) {
-                    Toast.makeText(this, "列表结束停止只对顺序播放生效", Toast.LENGTH_SHORT).show()
                     return@settingsOptionView
                 }
                 applyEndModeOption(option)
@@ -1046,7 +1053,6 @@ class PlayerActivity : Activity() {
             .apply()
         scheduleTimedStopIfNeeded()
         updateSettingsButton()
-        Toast.makeText(this, option.label, Toast.LENGTH_SHORT).show()
     }
 
     private fun restoreEndMode() {
@@ -1247,7 +1253,6 @@ class PlayerActivity : Activity() {
 
     private fun toggleSubtitles() {
         if (subtitleOptions.isEmpty()) {
-            Toast.makeText(this, "没有可用字幕", Toast.LENGTH_SHORT).show()
             return
         }
         selectSubtitleSource(if (selectedSubtitleIndex > 0) 0 else 1)
@@ -1255,7 +1260,7 @@ class PlayerActivity : Activity() {
 
     private fun selectSubtitleSource(subtitleIndex: Int) {
         selectedSubtitleIndex = subtitleIndex.coerceAtLeast(0)
-        applySubtitleSelection(showToast = true)
+        applySubtitleSelection()
         updateSubtitleButton()
     }
 
@@ -1274,7 +1279,7 @@ class PlayerActivity : Activity() {
             .build()
     }
 
-    private fun applySubtitleSelection(showToast: Boolean) {
+    private fun applySubtitleSelection() {
         val exoPlayer = player ?: return
         val next = buildTextTrackSelectionParameters(
             current = exoPlayer.trackSelectionParameters,
@@ -1283,13 +1288,6 @@ class PlayerActivity : Activity() {
         )
         if (exoPlayer.trackSelectionParameters != next) {
             exoPlayer.trackSelectionParameters = next
-        }
-        if (showToast) {
-            Toast.makeText(
-                this,
-                if (selectedSubtitleIndex > 0) "字幕已开启" else "字幕已关闭",
-                Toast.LENGTH_SHORT,
-            ).show()
         }
     }
 
@@ -1322,6 +1320,10 @@ class PlayerActivity : Activity() {
         val speed = playbackSpeedOptions[selectedPlaybackSpeedIndex]
         speedButton.text = speedButtonLabel(speed)
         speedButton.contentDescription = "切换播放速度，当前${speedLabel(speed)}"
+    }
+
+    private fun updateSelectedPlaybackSpeedFromPlayer(speed: Float) {
+        selectedPlaybackSpeedIndex = playbackSpeedOptions.indexOfClosestSpeed(speed)
     }
 
     private fun updateLoopModeButton() {
