@@ -1240,15 +1240,14 @@ class MainActivity : Activity() {
             return
         }
         val playbackQueue = playbackQueueFor(item)
+        val progress = progressFor(item)
+        val startPositionMs = if (fromBeginning || progress.isNearlyComplete) 0L else progress.positionMs
         status.text = libraryStatus()
         startActivity(
             Intent(this, PlayerActivity::class.java)
                 .putExtra(PlayerActivity.EXTRA_TITLE, item.title)
                 .putExtra(PlayerActivity.EXTRA_REMOTE_PATH, item.remotePath)
-                .putExtra(
-                    PlayerActivity.EXTRA_START_POSITION_MS,
-                    if (fromBeginning) 0L else progressFor(item).positionMs,
-                )
+                .putExtra(PlayerActivity.EXTRA_START_POSITION_MS, startPositionMs)
                 .putExtra(PlayerActivity.EXTRA_SOURCE_LANGUAGE, item.sourceLanguage)
                 .putExtra(PlayerActivity.EXTRA_HAS_SUBTITLE_RESOURCES, item.subtitleResources.isNotEmpty())
                 .putStringArrayListExtra(
