@@ -492,7 +492,7 @@ class PlayerActivity : Activity() {
                 addView(nextButton, controlLayoutParams())
 
                 settingsButton = controlIconButton(
-                    icon = android.R.drawable.ic_menu_manage,
+                    icon = R.drawable.ic_settings_gear,
                     description = "播放设置",
                 ).apply {
                     setOnClickListener {
@@ -871,24 +871,31 @@ class PlayerActivity : Activity() {
 
     private fun showPlaybackSettingsDialog() {
         showControls(autoHide = false, focusTarget = settingsButton)
-        val dialog = Dialog(this).apply {
-            window?.setBackgroundDrawableResource(android.R.color.transparent)
-        }
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), dp(24), dp(28), dp(24))
-            background = getDrawable(R.drawable.player_control_button_background)
+        val dialog = Dialog(this)
+        val panel = settingsPanel(title = "设置")
+        val endModeOption = settingsMenuOptionView(
+            label = "定时结束",
+            selected = endMode != PlaybackEndMode.NONE,
+        ) {
+            dialog.dismiss()
+            showEndModeSettingsDialog()
         }
         panel.addView(
-            TextView(this).apply {
-                text = "定时结束"
-                setTextColor(Color.WHITE)
-                textSize = 22f
-                setShadowLayer(2f, 1f, 1f, Color.BLACK)
-                gravity = Gravity.CENTER_VERTICAL
-            },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)),
+            endModeOption,
+            settingsOptionLayoutParams(index = 0, isLast = true),
         )
+        showSettingsDialog(
+            dialog = dialog,
+            panel = panel,
+            widthDp = 420,
+            firstFocus = endModeOption,
+        )
+    }
+
+    private fun showEndModeSettingsDialog() {
+        showControls(autoHide = false, focusTarget = settingsButton)
+        val dialog = Dialog(this)
+        val panel = settingsPanel(title = "定时结束")
         val options = listOf(
             EndModeOption("当前视频结束停止", PlaybackEndMode.CURRENT_VIDEO_STOP),
             EndModeOption("列表结束停止", PlaybackEndMode.LIST_END_STOP),
@@ -896,49 +903,101 @@ class PlayerActivity : Activity() {
             EndModeOption("1 小时后停止", PlaybackEndMode.TIMED_STOP, 60),
             EndModeOption("2 小时后停止", PlaybackEndMode.TIMED_STOP, 120),
         )
+        var firstFocus: View? = null
         options.forEachIndexed { index, option ->
             val available = option.mode != PlaybackEndMode.LIST_END_STOP ||
                 playbackLoopMode == PlaybackLoopMode.SEQUENTIAL
+            val optionView = settingsOptionView(option, available) {
+                if (!available) {
+                    Toast.makeText(this, "列表结束停止只对顺序播放生效", Toast.LENGTH_SHORT).show()
+                    return@settingsOptionView
+                }
+                applyEndModeOption(option)
+                dialog.dismiss()
+            }
+            if (firstFocus == null && available) firstFocus = optionView
             panel.addView(
-                settingsOptionView(option, available) {
-                    if (!available) {
-                        Toast.makeText(this, "列表结束停止只对顺序播放生效", Toast.LENGTH_SHORT).show()
-                        return@settingsOptionView
-                    }
-                    applyEndModeOption(option)
-                    dialog.dismiss()
-                },
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)).apply {
-                    topMargin = if (index == 0) dp(16) else dp(8)
-                },
+                optionView,
+                settingsOptionLayoutParams(index = index, isLast = index == options.lastIndex),
             )
         }
-        dialog.setContentView(panel)
+        showSettingsDialog(
+            dialog = dialog,
+            panel = panel,
+            widthDp = 460,
+            firstFocus = firstFocus,
+        )
+    }
+
+    private fun settingsPanel(title: String): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(30), dp(26), dp(30), dp(30))
+            background = getDrawable(R.drawable.player_control_button_background)
+            addView(
+                TextView(this@PlayerActivity).apply {
+                    text = title
+                    setTextColor(Color.WHITE)
+                    textSize = 22f
+                    setShadowLayer(2f, 1f, 1f, Color.BLACK)
+                    gravity = Gravity.CENTER_VERTICAL
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)),
+            )
+        }
+
+    private fun showSettingsDialog(
+        dialog: Dialog,
+        panel: View,
+        widthDp: Int,
+        firstFocus: View?,
+    ) {
+        val frame = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            addView(
+                panel,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        dialog.setContentView(frame)
         dialog.setOnDismissListener {
             showControls(autoHide = false, focusTarget = settingsButton)
         }
         dialog.show()
-        dialog.window?.setLayout(dp(420), ViewGroup.LayoutParams.WRAP_CONTENT)
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setLayout(dp(widthDp), ViewGroup.LayoutParams.WRAP_CONTENT)
+            decorView.clipToOutline = false
+        }
+        firstFocus?.requestFocus()
     }
 
-    private fun settingsOptionView(
-        option: EndModeOption,
-        available: Boolean,
+    private fun settingsMenuOptionView(
+        label: String,
+        selected: Boolean,
+        available: Boolean = true,
         onSelected: () -> Unit,
     ): TextView =
         TextView(this).apply {
             id = View.generateViewId()
-            text = option.label
-            contentDescription = option.label
+            text = label
+            contentDescription = label
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), 0, dp(18), 0)
+            setPadding(dp(20), 0, dp(20), 0)
             setTextColor(if (available) Color.WHITE else Color.rgb(145, 145, 145))
             textSize = 18f
             setShadowLayer(2f, 1f, 1f, Color.BLACK)
             background = getDrawable(R.drawable.player_control_button_background)
             isFocusable = true
             isClickable = true
-            alpha = if (isCurrentEndModeOption(option)) 1f else if (available) 0.86f else 0.45f
+            alpha = if (selected) 1f else if (available) 0.86f else 0.45f
             setOnClickListener { onSelected() }
             setOnFocusChangeListener { view, hasFocus ->
                 view.animate()
@@ -948,6 +1007,26 @@ class PlayerActivity : Activity() {
                     .start()
             }
         }
+
+    private fun settingsOptionLayoutParams(index: Int, isLast: Boolean): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(58)).apply {
+            topMargin = if (index == 0) dp(18) else dp(10)
+            leftMargin = dp(8)
+            rightMargin = dp(8)
+            bottomMargin = if (isLast) dp(8) else 0
+        }
+
+    private fun settingsOptionView(
+        option: EndModeOption,
+        available: Boolean,
+        onSelected: () -> Unit,
+    ): TextView =
+        settingsMenuOptionView(
+            label = option.label,
+            selected = isCurrentEndModeOption(option),
+            available = available,
+            onSelected = onSelected,
+        )
 
     private fun applyEndModeOption(option: EndModeOption) {
         endMode = option.mode
@@ -1251,7 +1330,7 @@ class PlayerActivity : Activity() {
 
     private fun updateSettingsButton() {
         if (!::settingsButton.isInitialized) return
-        settingsButton.setImageResource(android.R.drawable.ic_menu_manage)
+        settingsButton.setImageResource(R.drawable.ic_settings_gear)
         settingsButton.contentDescription = when (endMode) {
             PlaybackEndMode.NONE -> "播放设置"
             PlaybackEndMode.CURRENT_VIDEO_STOP -> "播放设置，当前视频结束停止"
