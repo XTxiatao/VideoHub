@@ -55,6 +55,7 @@ class PlayerActivity : Activity() {
     private var currentSourceLanguage: String = ""
     private var currentHasSubtitleResources: Boolean = false
     private var playbackLoopMode: PlaybackLoopMode = PlaybackLoopMode.SEQUENTIAL
+    private var selectedPlaybackSpeedIndex: Int = DEFAULT_PLAYBACK_SPEED_INDEX
     private var pendingMediaSwitch: Boolean = false
     private var subtitleButton: ImageButton? = null
     private lateinit var playerView: PlayerView
@@ -838,12 +839,15 @@ class PlayerActivity : Activity() {
 
     private fun cyclePlaybackSpeed() {
         val exoPlayer = player ?: return
-        val current = exoPlayer.playbackParameters.speed
-        val currentIndex = playbackSpeedOptions.indexOfClosestSpeed(current)
-        val next = playbackSpeedOptions[(currentIndex + 1) % playbackSpeedOptions.size]
-        exoPlayer.setPlaybackSpeed(next)
+        selectedPlaybackSpeedIndex = (selectedPlaybackSpeedIndex + 1) % playbackSpeedOptions.size
+        val next = playbackSpeedOptions[selectedPlaybackSpeedIndex]
+        applySelectedPlaybackSpeed(exoPlayer)
         updateSpeedButton()
         Toast.makeText(this, "播放速度 ${speedLabel(next)}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun applySelectedPlaybackSpeed(exoPlayer: ExoPlayer) {
+        exoPlayer.setPlaybackSpeed(playbackSpeedOptions[selectedPlaybackSpeedIndex])
     }
 
     private fun cyclePlaybackLoopMode() {
@@ -1189,6 +1193,7 @@ class PlayerActivity : Activity() {
         if (startPositionMs > 0L) exoPlayer.seekTo(startPositionMs)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+        applySelectedPlaybackSpeed(exoPlayer)
         applyLoopMode(exoPlayer)
         updateSpeedButton()
         updateLoopModeButton()
@@ -1314,7 +1319,7 @@ class PlayerActivity : Activity() {
 
     private fun updateSpeedButton() {
         if (!::speedButton.isInitialized) return
-        val speed = player?.playbackParameters?.speed ?: 1.0f
+        val speed = playbackSpeedOptions[selectedPlaybackSpeedIndex]
         speedButton.text = speedButtonLabel(speed)
         speedButton.contentDescription = "切换播放速度，当前${speedLabel(speed)}"
     }
@@ -1713,8 +1718,13 @@ class PlayerActivity : Activity() {
         return indices.minByOrNull { kotlin.math.abs(this[it] - speed) } ?: 1
     }
 
-    private fun speedLabel(speed: Float): String =
-        if (speed.closeTo(speed.toInt().toFloat())) "${speed.toInt()}x" else "%.2fx".format(speed).trimEnd('0')
+    private fun speedLabel(speed: Float): String {
+        if (speed.closeTo(speed.toInt().toFloat())) return "${speed.toInt()}x"
+        val value = "%.2f".format(java.util.Locale.US, speed)
+            .trimEnd('0')
+            .trimEnd('.')
+        return "${value}x"
+    }
 
     private fun speedButtonLabel(speed: Float): String =
         speedLabel(playbackSpeedOptions[playbackSpeedOptions.indexOfClosestSpeed(speed)])
@@ -1931,6 +1941,7 @@ class PlayerActivity : Activity() {
         private const val SEEK_STEP_FALLBACK_MS = 10_000L
         private const val PROGRESS_MAX = 1000
         private const val RESUME_THRESHOLD_MS = 30L * 1000
+        private const val DEFAULT_PLAYBACK_SPEED_INDEX = 1
         private const val PREF_ALIST_TOKEN = "alist_token"
         private const val PLAYBACK_PREFS_NAME = "video_playback_preferences"
         private const val KEY_LOOP_MODE = "loop_mode"
