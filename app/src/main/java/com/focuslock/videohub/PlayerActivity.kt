@@ -2,7 +2,6 @@ package com.focuslock.videohub
 
 import android.app.Activity
 import android.app.Dialog
-import android.content.Context
 import android.content.res.ColorStateList
 import android.content.SharedPreferences
 import android.graphics.Color
@@ -11,8 +10,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -29,16 +26,10 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
-import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.audio.AudioCapabilities
-import androidx.media3.exoplayer.audio.AudioOffloadSupport
-import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import org.json.JSONArray
@@ -64,8 +55,6 @@ class PlayerActivity : Activity() {
     private var currentSourceLanguage: String = ""
     private var currentHasSubtitleResources: Boolean = false
     private var playbackLoopMode: PlaybackLoopMode = PlaybackLoopMode.SEQUENTIAL
-    private var selectedPlaybackSpeedIndex: Int = DEFAULT_PLAYBACK_SPEED_INDEX
-    private var desiredPlaybackSpeed: Float = 1.0f
     private var pendingMediaSwitch: Boolean = false
     private var subtitleButton: ImageButton? = null
     private lateinit var playerView: PlayerView
@@ -73,7 +62,6 @@ class PlayerActivity : Activity() {
     private lateinit var loadingOverlay: ProgressBar
     private lateinit var titleText: TextView
     private lateinit var playPauseButton: ImageButton
-    private lateinit var speedButton: TextView
     private lateinit var loopModeButton: ImageButton
     private lateinit var previousButton: ImageButton
     private lateinit var nextButton: ImageButton
@@ -82,29 +70,13 @@ class PlayerActivity : Activity() {
     private lateinit var timeText: TextView
     private val controlsHandler = Handler(Looper.getMainLooper())
     private val resolverExecutor = Executors.newSingleThreadExecutor()
-    private val playbackSpeedOptions = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
     private val hideControlsRunnable = Runnable { hideControls() }
     private val commitSeekRunnable = Runnable { commitPendingSeek(showControlsAfter = true) }
     private val timedStopRunnable = Runnable { stopPlaybackFromEndMode() }
-    private val speedVerificationRunnable = Runnable { finishSpeedVerification() }
-    private val speedFallbackRunnable = object : Runnable {
-        override fun run() {
-            applySpeedFallbackTick()
-            if (speedFallbackEnabled) {
-                controlsHandler.postDelayed(this, SPEED_FALLBACK_TICK_MS)
-            }
-        }
-    }
     private var isUserSeeking: Boolean = false
     private var pendingSeekPositionMs: Long = C.TIME_UNSET
     private var endMode: PlaybackEndMode = PlaybackEndMode.NONE
     private var timedStopAtMs: Long = 0L
-    private var speedVerificationStartWallMs: Long = 0L
-    private var speedVerificationStartPositionMs: Long = 0L
-    private var speedVerificationTarget: Float = 1.0f
-    private var speedVerificationRunning: Boolean = false
-    private var speedFallbackEnabled: Boolean = false
-    private var speedFallbackLastWallMs: Long = 0L
     private val updateProgressRunnable = object : Runnable {
         override fun run() {
             updateProgress()
@@ -115,7 +87,6 @@ class PlayerActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("videohub", MODE_PRIVATE)
-        desiredPlaybackSpeed = playbackSpeedOptions[selectedPlaybackSpeedIndex]
         currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         val initialUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
         remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
@@ -186,7 +157,7 @@ class PlayerActivity : Activity() {
         updateSettingsButton()
         scheduleTimedStopIfNeeded()
 
-        player = ExoPlayer.Builder(this, playbackRenderersFactory()).build().also { exoPlayer ->
+        player = ExoPlayer.Builder(this).build().also { exoPlayer ->
             playerView.player = exoPlayer
             applyLoopMode(exoPlayer)
             exoPlayer.addListener(object : Player.Listener {
@@ -208,12 +179,6 @@ class PlayerActivity : Activity() {
                         handlePlaybackEnded()
                     } else {
                         showLoading(playbackState == Player.STATE_BUFFERING || pendingMediaSwitch)
-                        if (playbackState == Player.STATE_READY) {
-                            if (!speedFallbackEnabled) {
-                                applyDesiredPlaybackSpeed(this@PlayerActivity.player, "state_ready")
-                            }
-                            scheduleSpeedVerificationIfNeeded("state_ready")
-                        }
                     }
                     updateProgress()
                     updateQueueButtons()
@@ -227,35 +192,11 @@ class PlayerActivity : Activity() {
                     } else if (!isPlaying) {
                         controlsHandler.removeCallbacks(hideControlsRunnable)
                     }
-                    if (isPlaying) {
-                        scheduleSpeedVerificationIfNeeded("is_playing")
-                    }
                 }
 
                 override fun onTracksChanged(tracks: Tracks) {
                     applySubtitleSelection()
                     updateSubtitleButton()
-                }
-
-                override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
-                    Log.i(
-                        TAG,
-                        "Playback parameters changed actualSpeed=${playbackParameters.speed} desiredSpeed=$desiredPlaybackSpeed",
-                    )
-                    if (speedFallbackEnabled) {
-                        if (desiredPlaybackSpeed <= 1.0f) {
-                            stopSpeedFallback("target_speed_$desiredPlaybackSpeed")
-                        }
-                        return
-                    }
-                    when {
-                        desiredPlaybackSpeed > 1.0f && playbackParameters.speed.closeTo(1.0f) -> {
-                            startSpeedFallback("player_reset")
-                        }
-                        playbackParameters.speed.closeTo(desiredPlaybackSpeed) -> {
-                            stopSpeedFallback("native_speed_active")
-                        }
-                    }
                 }
 
             })
@@ -373,11 +314,6 @@ class PlayerActivity : Activity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun playbackRenderersFactory(): DefaultRenderersFactory =
-        SpeedCapableRenderersFactory(this)
-            .setEnableDecoderFallback(true)
-            .setEnableAudioTrackPlaybackParams(false)
 
     private fun PlayerView.applyFocusLockSubtitleStyle() {
         subtitleView?.apply {
@@ -501,14 +437,6 @@ class PlayerActivity : Activity() {
             val row = LinearLayout(this@PlayerActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
-                speedButton = controlTextButton("1.0x", "切换播放速度").apply {
-                    setOnClickListener {
-                        cyclePlaybackSpeed()
-                        showControls()
-                    }
-                }
-                addView(speedButton, controlLayoutParams())
-
                 loopModeButton = controlIconButton(
                     icon = loopModeIconRes(playbackLoopMode),
                     description = "切换循环模式",
@@ -590,20 +518,6 @@ class PlayerActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER
         }
 
-    private fun controlTextButton(label: String, description: String): TextView =
-        TextView(this).apply {
-            id = View.generateViewId()
-            text = label
-            contentDescription = description
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            setShadowLayer(2f, 1f, 1f, Color.BLACK)
-            background = getDrawable(R.drawable.player_control_button_background)
-            isFocusable = true
-            isClickable = true
-        }
-
     private fun configureBottomControlFocus() {
         progressBar.id = View.generateViewId()
         playPauseButton.id = View.generateViewId()
@@ -615,13 +529,12 @@ class PlayerActivity : Activity() {
             button.nextFocusDownId = button.id
         }
         progressBar.nextFocusUpId = playPauseButton.id
-        progressBar.nextFocusDownId = speedButton.id
+        progressBar.nextFocusDownId = loopModeButton.id
         playPauseButton.nextFocusDownId = progressBar.id
     }
 
     private fun bottomControlButtons(): List<View> =
         buildList {
-            if (::speedButton.isInitialized) add(speedButton)
             if (::loopModeButton.isInitialized) add(loopModeButton)
             subtitleButton?.let { add(it) }
             if (::previousButton.isInitialized) add(previousButton)
@@ -642,7 +555,7 @@ class PlayerActivity : Activity() {
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    speedButton.requestFocus()
+                    loopModeButton.requestFocus()
                     showControls(autoHide = false)
                     true
                 }
@@ -700,7 +613,7 @@ class PlayerActivity : Activity() {
             controlsLayer.alpha = 1f
             when {
                 focusTarget != null && focusTarget.isShown && focusTarget.isFocusable -> focusTarget.requestFocus()
-                ::speedButton.isInitialized && currentFocus?.isShown != true -> speedButton.requestFocus()
+                ::loopModeButton.isInitialized && currentFocus?.isShown != true -> loopModeButton.requestFocus()
             }
         }
         controlsHandler.removeCallbacks(hideControlsRunnable)
@@ -897,120 +810,6 @@ class PlayerActivity : Activity() {
         progressBar.progressTintList = ColorStateList.valueOf(active)
         progressBar.progressBackgroundTintList = ColorStateList.valueOf(Color.argb(118, 255, 255, 255))
         progressBar.secondaryProgressTintList = ColorStateList.valueOf(Color.argb(168, 255, 255, 255))
-    }
-
-    private fun cyclePlaybackSpeed() {
-        val exoPlayer = player ?: return
-        selectedPlaybackSpeedIndex = (selectedPlaybackSpeedIndex + 1) % playbackSpeedOptions.size
-        desiredPlaybackSpeed = playbackSpeedOptions[selectedPlaybackSpeedIndex]
-        applyDesiredPlaybackSpeed(exoPlayer, "button")
-        scheduleSpeedVerificationIfNeeded("button")
-        updateSpeedButton()
-    }
-
-    private fun applyDesiredPlaybackSpeed(exoPlayer: ExoPlayer?, reason: String) {
-        exoPlayer ?: return
-        if (desiredPlaybackSpeed <= 1.0f) {
-            stopSpeedFallback("target_speed_$desiredPlaybackSpeed")
-            speedVerificationRunning = false
-            controlsHandler.removeCallbacks(speedVerificationRunnable)
-        }
-        if (speedFallbackEnabled && desiredPlaybackSpeed > 1.0f) {
-            Log.i(TAG, "Update seek-based speed fallback target reason=$reason desiredSpeed=$desiredPlaybackSpeed")
-            scheduleSpeedVerificationIfNeeded(reason)
-            return
-        }
-        exoPlayer.playbackParameters = PlaybackParameters(desiredPlaybackSpeed, 1f)
-        Log.i(
-            TAG,
-            "Apply playback speed reason=$reason desiredSpeed=$desiredPlaybackSpeed playerSpeed=${exoPlayer.playbackParameters.speed}",
-        )
-        if (desiredPlaybackSpeed > 1.0f) {
-            controlsHandler.postDelayed({
-                val currentPlayer = player
-                if (currentPlayer === exoPlayer &&
-                    desiredPlaybackSpeed > 1.0f &&
-                    currentPlayer.playbackParameters.speed.closeTo(1.0f)
-                ) {
-                    startSpeedFallback("post_apply_check")
-                }
-            }, SPEED_FALLBACK_CHECK_DELAY_MS)
-        }
-    }
-
-    private fun scheduleSpeedVerificationIfNeeded(reason: String) {
-        val exoPlayer = player ?: return
-        if (desiredPlaybackSpeed.closeTo(1.0f)) return
-        if (!exoPlayer.isPlaying || exoPlayer.playbackState != Player.STATE_READY) {
-            Log.i(
-                TAG,
-                "Skip speed verification reason=$reason desiredSpeed=$desiredPlaybackSpeed state=${exoPlayer.playbackState} isPlaying=${exoPlayer.isPlaying}",
-            )
-            return
-        }
-        if (speedVerificationRunning && speedVerificationTarget.closeTo(desiredPlaybackSpeed)) {
-            return
-        }
-        controlsHandler.removeCallbacks(speedVerificationRunnable)
-        speedVerificationRunning = true
-        speedVerificationTarget = desiredPlaybackSpeed
-        speedVerificationStartWallMs = SystemClock.elapsedRealtime()
-        speedVerificationStartPositionMs = exoPlayer.currentPosition
-        Log.i(
-            TAG,
-            "Start playback speed verification reason=$reason desiredSpeed=$speedVerificationTarget positionMs=$speedVerificationStartPositionMs",
-        )
-        controlsHandler.postDelayed(speedVerificationRunnable, SPEED_VERIFICATION_WINDOW_MS)
-    }
-
-    private fun finishSpeedVerification() {
-        speedVerificationRunning = false
-        val exoPlayer = player ?: return
-        val wallDeltaMs = SystemClock.elapsedRealtime() - speedVerificationStartWallMs
-        val mediaDeltaMs = exoPlayer.currentPosition - speedVerificationStartPositionMs
-        if (wallDeltaMs <= 0L || mediaDeltaMs <= 0L) {
-            Log.i(
-                TAG,
-                "Playback speed verification skipped desiredSpeed=$speedVerificationTarget wallDeltaMs=$wallDeltaMs mediaDeltaMs=$mediaDeltaMs isPlaying=${exoPlayer.isPlaying}",
-            )
-            return
-        }
-        val ratio = mediaDeltaMs.toFloat() / wallDeltaMs.toFloat()
-        Log.i(
-            TAG,
-            "Playback speed verified desiredSpeed=$speedVerificationTarget actualPlayerSpeed=${exoPlayer.playbackParameters.speed} mediaDeltaMs=$mediaDeltaMs wallDeltaMs=$wallDeltaMs ratio=$ratio isPlaying=${exoPlayer.isPlaying}",
-        )
-    }
-
-    private fun startSpeedFallback(reason: String) {
-        if (desiredPlaybackSpeed <= 1.0f || speedFallbackEnabled) return
-        speedFallbackEnabled = true
-        speedFallbackLastWallMs = SystemClock.elapsedRealtime()
-        Log.i(TAG, "Enable seek-based speed fallback reason=$reason desiredSpeed=$desiredPlaybackSpeed")
-        controlsHandler.removeCallbacks(speedFallbackRunnable)
-        controlsHandler.postDelayed(speedFallbackRunnable, SPEED_FALLBACK_TICK_MS)
-    }
-
-    private fun stopSpeedFallback(reason: String) {
-        if (!speedFallbackEnabled) return
-        speedFallbackEnabled = false
-        controlsHandler.removeCallbacks(speedFallbackRunnable)
-        Log.i(TAG, "Disable seek-based speed fallback reason=$reason desiredSpeed=$desiredPlaybackSpeed")
-    }
-
-    private fun applySpeedFallbackTick() {
-        val exoPlayer = player ?: return
-        val now = SystemClock.elapsedRealtime()
-        val elapsedMs = (now - speedFallbackLastWallMs).coerceAtLeast(0L)
-        speedFallbackLastWallMs = now
-        if (desiredPlaybackSpeed <= 1.0f || !exoPlayer.isPlaying || exoPlayer.playbackState != Player.STATE_READY) {
-            return
-        }
-        val duration = exoPlayer.duration.takeIf { it > 0L } ?: return
-        val extraMs = ((desiredPlaybackSpeed - 1.0f) * elapsedMs * SPEED_FALLBACK_COMPENSATION).toLong()
-        if (extraMs <= 0L) return
-        val target = (exoPlayer.currentPosition + extraMs).coerceIn(0L, duration)
-        exoPlayer.seekTo(target)
     }
 
     private fun cyclePlaybackLoopMode() {
@@ -1340,7 +1139,6 @@ class PlayerActivity : Activity() {
         subtitleOptions = subtitles
         selectedSubtitleIndex = 0
         clearPendingSeek()
-        stopSpeedFallback("set_media")
         showLoading(true)
         if (::titleText.isInitialized) titleText.text = title
         exoPlayer.setMediaItem(mediaItem(url))
@@ -1354,9 +1152,7 @@ class PlayerActivity : Activity() {
         if (startPositionMs > 0L) exoPlayer.seekTo(startPositionMs)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
-        applyDesiredPlaybackSpeed(exoPlayer, "set_media")
         applyLoopMode(exoPlayer)
-        updateSpeedButton()
         updateLoopModeButton()
         updateSubtitleButton()
         updateQueueButtons()
@@ -1468,13 +1264,6 @@ class PlayerActivity : Activity() {
                 else -> "没有可用字幕"
             }
         }
-    }
-
-    private fun updateSpeedButton() {
-        if (!::speedButton.isInitialized) return
-        val speed = playbackSpeedOptions[selectedPlaybackSpeedIndex]
-        speedButton.text = speedButtonLabel(speed)
-        speedButton.contentDescription = "切换播放速度，当前${speedLabel(speed)}"
     }
 
     private fun updateLoopModeButton() {
@@ -1863,26 +1652,6 @@ class PlayerActivity : Activity() {
             .apply()
     }
 
-    private fun Float.closeTo(other: Float): Boolean =
-        kotlin.math.abs(this - other) < 0.01f
-
-    private fun List<Float>.indexOfClosestSpeed(speed: Float): Int {
-        val exact = indexOfFirst { it.closeTo(speed) }
-        if (exact >= 0) return exact
-        return indices.minByOrNull { kotlin.math.abs(this[it] - speed) } ?: 1
-    }
-
-    private fun speedLabel(speed: Float): String {
-        if (speed.closeTo(speed.toInt().toFloat())) return "${speed.toInt()}x"
-        val value = "%.2f".format(java.util.Locale.US, speed)
-            .trimEnd('0')
-            .trimEnd('.')
-        return "${value}x"
-    }
-
-    private fun speedButtonLabel(speed: Float): String =
-        speedLabel(playbackSpeedOptions[playbackSpeedOptions.indexOfClosestSpeed(speed)])
-
     private fun loopModeIconRes(mode: PlaybackLoopMode): Int =
         when (mode) {
             PlaybackLoopMode.SEQUENTIAL -> R.drawable.ic_sequence_playback
@@ -2075,22 +1844,7 @@ class PlayerActivity : Activity() {
             split('/').joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
     }
 
-    private class SpeedCapableRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
-        override fun buildAudioSink(
-            context: Context,
-            enableFloatOutput: Boolean,
-            enableAudioTrackPlaybackParams: Boolean,
-        ): AudioSink =
-            DefaultAudioSink.Builder(context)
-                .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
-                .setEnableFloatOutput(enableFloatOutput)
-                .setEnableAudioTrackPlaybackParams(false)
-                .setAudioOffloadSupportProvider { _, _ -> AudioOffloadSupport.DEFAULT_UNSUPPORTED }
-                .build()
-    }
-
     companion object {
-        private const val TAG = "VideoHubPlayer"
         const val EXTRA_TITLE = "com.focuslock.videohub.extra.TITLE"
         const val EXTRA_URL = "com.focuslock.videohub.extra.URL"
         const val EXTRA_REMOTE_PATH = "com.focuslock.videohub.extra.REMOTE_PATH"
@@ -2107,14 +1861,9 @@ class PlayerActivity : Activity() {
         const val EXTRA_QUEUE_SUBTITLE_RESOURCES = "com.focuslock.videohub.extra.QUEUE_SUBTITLE_RESOURCES"
         private const val CONTROLS_HIDE_DELAY_MS = 4200L
         private const val SEEK_COMMIT_DELAY_MS = 700L
-        private const val SPEED_VERIFICATION_WINDOW_MS = 12_000L
-        private const val SPEED_FALLBACK_CHECK_DELAY_MS = 180L
-        private const val SPEED_FALLBACK_TICK_MS = 4_000L
-        private const val SPEED_FALLBACK_COMPENSATION = 1.25f
         private const val SEEK_STEP_FALLBACK_MS = 10_000L
         private const val PROGRESS_MAX = 1000
         private const val RESUME_THRESHOLD_MS = 30L * 1000
-        private const val DEFAULT_PLAYBACK_SPEED_INDEX = 1
         private const val PREF_ALIST_TOKEN = "alist_token"
         private const val PLAYBACK_PREFS_NAME = "video_playback_preferences"
         private const val KEY_LOOP_MODE = "loop_mode"
