@@ -143,17 +143,21 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(getColor(R.color.surface_dark))
             setPadding(dp(42), dp(28), dp(42), dp(24))
-            clipChildren = true
-            clipToPadding = true
+            clipChildren = false
+            clipToPadding = false
         }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
             clipChildren = false
             clipToPadding = false
         }
-        root.addView(header)
+        root.addView(header, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(76),
+        ))
 
         tabsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -161,13 +165,15 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        header.addView(tabsRow, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        ContentTab.values().forEach { tab ->
+        header.addView(tabsRow, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        ContentTab.values().forEachIndexed { index, tab ->
             tabsRow.addView(tabView(tab), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(46),
+                dp(56),
             ).apply {
-                rightMargin = dp(14)
+                gravity = Gravity.CENTER_VERTICAL
+                leftMargin = if (index == 0) dp(10) else 0
+                rightMargin = dp(18)
             })
         }
 
@@ -175,9 +181,12 @@ class MainActivity : Activity() {
             text = "正在连接 AList..."
             setTextColor(getColor(R.color.text_secondary))
             textSize = 15f
-            gravity = Gravity.END
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
         }
-        header.addView(status)
+        header.addView(status, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
 
         seriesAdapter = SeriesAdapter()
         episodeAdapter = EpisodeAdapter()
@@ -258,7 +267,7 @@ class MainActivity : Activity() {
             isClickable = true
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(18), 0, dp(18), 0)
+            setPadding(dp(22), dp(6), dp(22), dp(6))
             setOnClickListener {
                 switchToTab(tab, requestContentFocus = false)
             }
@@ -300,6 +309,11 @@ class MainActivity : Activity() {
             view.background = tabBackground(active, focused)
             view.scaleX = if (active || focused) TAB_ACTIVE_SCALE else 1f
             view.scaleY = if (active || focused) TAB_ACTIVE_SCALE else 1f
+            view.translationZ = when {
+                focused -> dp(8).toFloat()
+                active -> dp(4).toFloat()
+                else -> 0f
+            }
         }
     }
 
