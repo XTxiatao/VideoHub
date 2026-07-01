@@ -53,6 +53,7 @@ class PlayerActivity : Activity() {
     private lateinit var playerView: PlayerView
     private lateinit var controlsLayer: FrameLayout
     private lateinit var titleText: TextView
+    private lateinit var playPauseButton: ImageButton
     private lateinit var speedButton: TextView
     private lateinit var previousButton: ImageButton
     private lateinit var nextButton: ImageButton
@@ -137,6 +138,11 @@ class PlayerActivity : Activity() {
                     }
                     updateProgress()
                     updateQueueButtons()
+                    updatePlayPauseButton()
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    updatePlayPauseButton()
                 }
 
                 override fun onTracksChanged(tracks: Tracks) {
@@ -234,6 +240,7 @@ class PlayerActivity : Activity() {
             setBackgroundResource(R.drawable.player_controls_gradient)
             isFocusable = false
             addView(topControls())
+            addView(centerControls())
             addView(bottomControls())
         }
 
@@ -260,11 +267,42 @@ class PlayerActivity : Activity() {
             )
         }
 
+    private fun centerControls(): View =
+        ImageButton(this).apply {
+            playPauseButton = this
+            setImageResource(android.R.drawable.ic_media_pause)
+            setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
+            background = getDrawable(R.drawable.player_control_button_background)
+            contentDescription = "暂停"
+            isFocusable = true
+            isClickable = true
+            scaleType = ImageView.ScaleType.CENTER
+            setPadding(dp(22), dp(22), dp(22), dp(22))
+            setOnClickListener {
+                togglePlayback()
+                showControls()
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(86), dp(86), Gravity.CENTER)
+        }
+
     private fun bottomControls(): View =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(44), dp(0), dp(44), dp(34))
+            setPadding(dp(44), dp(0), dp(44), dp(30))
+            progressBar = SeekBar(this@PlayerActivity).apply {
+                max = PROGRESS_MAX
+                progress = 0
+                secondaryProgress = 0
+                splitTrack = false
+                isFocusable = false
+                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.argb(118, 255, 255, 255))
+                secondaryProgressTintList = android.content.res.ColorStateList.valueOf(Color.argb(168, 255, 255, 255))
+                setPadding(0, 0, 0, 0)
+            }
+            addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)))
             val row = LinearLayout(this@PlayerActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
@@ -323,19 +361,6 @@ class PlayerActivity : Activity() {
                 )
             }
             addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(76)))
-            progressBar = SeekBar(this@PlayerActivity).apply {
-                max = PROGRESS_MAX
-                progress = 0
-                secondaryProgress = 0
-                splitTrack = false
-                isFocusable = false
-                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-                progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-                progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.argb(118, 255, 255, 255))
-                secondaryProgressTintList = android.content.res.ColorStateList.valueOf(Color.argb(168, 255, 255, 255))
-                setPadding(0, 0, 0, 0)
-            }
-            addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(160),
@@ -514,6 +539,7 @@ class PlayerActivity : Activity() {
         updateSpeedButton()
         updateSubtitleButton()
         updateQueueButtons()
+        updatePlayPauseButton()
         updateProgress()
     }
 
@@ -522,7 +548,11 @@ class PlayerActivity : Activity() {
             Toast.makeText(this, "没有可用字幕", Toast.LENGTH_SHORT).show()
             return
         }
-        selectedSubtitleIndex = if (selectedSubtitleIndex == 0) 1 else 0
+        selectSubtitleSource(if (selectedSubtitleIndex > 0) 0 else 1)
+    }
+
+    private fun selectSubtitleSource(subtitleIndex: Int) {
+        selectedSubtitleIndex = subtitleIndex.coerceAtLeast(0)
         applySubtitleSelection(showToast = true)
         updateSubtitleButton()
     }
@@ -544,29 +574,21 @@ class PlayerActivity : Activity() {
 
     private fun applySubtitleSelection(showToast: Boolean) {
         val exoPlayer = player ?: return
-        val builder = exoPlayer.trackSelectionParameters
-            .buildUpon()
-            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-        val subtitle = subtitleOptions.getOrNull(selectedSubtitleIndex - 1)
-        if (subtitle == null) {
-            exoPlayer.trackSelectionParameters = builder
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                .setPreferredTextLanguage(null)
-                .setSelectUndeterminedTextLanguage(false)
-                .build()
-            if (showToast) Toast.makeText(this, "字幕已关闭", Toast.LENGTH_SHORT).show()
-            return
+        val next = buildTextTrackSelectionParameters(
+            current = exoPlayer.trackSelectionParameters,
+            tracks = exoPlayer.currentTracks,
+            selectedSubtitleIndex = selectedSubtitleIndex,
+        )
+        if (exoPlayer.trackSelectionParameters != next) {
+            exoPlayer.trackSelectionParameters = next
         }
-        val language = subtitle.language.takeIf { it.isNotBlank() }
-        findSelectedTextTrackOverride(exoPlayer.currentTracks, subtitle, selectedSubtitleIndex)?.let { override ->
-            builder.setOverrideForType(override)
+        if (showToast) {
+            Toast.makeText(
+                this,
+                if (selectedSubtitleIndex > 0) "字幕已开启" else "字幕已关闭",
+                Toast.LENGTH_SHORT,
+            ).show()
         }
-        exoPlayer.trackSelectionParameters = builder
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .setPreferredTextLanguage(language)
-            .setSelectUndeterminedTextLanguage(language == null)
-            .build()
-        if (showToast) Toast.makeText(this, "字幕已开启", Toast.LENGTH_SHORT).show()
     }
 
     private fun updateSubtitleButton() {
@@ -599,6 +621,18 @@ class PlayerActivity : Activity() {
         nextButton.isEnabled = nextEnabled
         previousButton.alpha = if (previousEnabled) 1f else 0.42f
         nextButton.alpha = if (nextEnabled) 1f else 0.42f
+    }
+
+    private fun updatePlayPauseButton() {
+        if (!::playPauseButton.isInitialized) return
+        val exoPlayer = player
+        val isPlaying = exoPlayer?.isPlaying == true
+        playPauseButton.setImageResource(
+            if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+        )
+        playPauseButton.contentDescription = if (isPlaying) "暂停" else "播放"
+        playPauseButton.isEnabled = exoPlayer != null
+        playPauseButton.alpha = if (exoPlayer != null) 1f else 0.55f
     }
 
     private fun updateProgress() {
@@ -650,6 +684,31 @@ class PlayerActivity : Activity() {
             return TrackSelectionOverride(only.first.mediaTrackGroup, only.second)
         }
         return null
+    }
+
+    private fun buildTextTrackSelectionParameters(
+        current: androidx.media3.common.TrackSelectionParameters,
+        tracks: Tracks,
+        selectedSubtitleIndex: Int,
+    ): androidx.media3.common.TrackSelectionParameters {
+        val builder = current.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        val subtitle = subtitleOptions.getOrNull(selectedSubtitleIndex - 1)
+        if (subtitle == null) {
+            return builder
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .setPreferredTextLanguage(null)
+                .setSelectUndeterminedTextLanguage(false)
+                .build()
+        }
+        val language = subtitle.language.takeIf { it.isNotBlank() }
+        builder
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setPreferredTextLanguage(language)
+            .setSelectUndeterminedTextLanguage(language == null)
+        findSelectedTextTrackOverride(tracks, subtitle, selectedSubtitleIndex)?.let { override ->
+            builder.setOverrideForType(override)
+        }
+        return builder.build()
     }
 
     private fun Pair<Tracks.Group, Int>.formatMatches(subtitle: SubtitleOption): Boolean {
