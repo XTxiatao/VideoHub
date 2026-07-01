@@ -65,6 +65,9 @@ class PlayerActivity : Activity() {
     private val resolverExecutor = Executors.newSingleThreadExecutor()
     private val playbackSpeedOptions = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
     private val hideControlsRunnable = Runnable { hideControls() }
+    private val commitSeekRunnable = Runnable { commitPendingSeek(showControlsAfter = true) }
+    private var isUserSeeking: Boolean = false
+    private var pendingSeekPositionMs: Long = C.TIME_UNSET
     private val updateProgressRunnable = object : Runnable {
         override fun run() {
             updateProgress()
@@ -146,6 +149,11 @@ class PlayerActivity : Activity() {
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     updatePlayPauseButton()
+                    if (isPlaying && controlsVisible()) {
+                        showControls()
+                    } else if (!isPlaying) {
+                        controlsHandler.removeCallbacks(hideControlsRunnable)
+                    }
                 }
 
                 override fun onTracksChanged(tracks: Tracks) {
@@ -216,17 +224,16 @@ class PlayerActivity : Activity() {
             KeyEvent.KEYCODE_ENTER,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                 showControls(focusTarget = playPauseButton)
-                togglePlayback()
+                togglePlayback(hideControlsWhenStarting = true)
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PLAY -> {
                 showControls(focusTarget = playPauseButton)
-                player?.play()
+                startPlayback(hideControlsWhenStarting = true)
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                showControls(focusTarget = playPauseButton)
-                player?.pause()
+                pausePlayback()
                 true
             }
             else -> super.onKeyDown(keyCode, event)
@@ -322,8 +329,7 @@ class PlayerActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER
             setPadding(dp(22), dp(22), dp(22), dp(22))
             setOnClickListener {
-                togglePlayback()
-                showControls()
+                togglePlayback(hideControlsWhenStarting = true)
             }
             layoutParams = FrameLayout.LayoutParams(dp(86), dp(86), Gravity.CENTER)
         }
@@ -346,6 +352,20 @@ class PlayerActivity : Activity() {
                 isClickable = true
                 setPadding(0, 0, 0, 0)
                 setOnFocusChangeListener { _, hasFocus -> setProgressBarTint(hasFocus) }
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onStartTrackingTouch(seekBar: SeekBar) {
+                        beginUserSeek()
+                    }
+
+                    override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                        if (!fromUser) return
+                        updatePendingSeek(positionForProgress(progress))
+                    }
+
+                    override fun onStopTrackingTouch(seekBar: SeekBar) {
+                        schedulePendingSeekCommit(delayMs = 0L)
+                    }
+                })
             }
             setProgressBarTint(false)
             progressRow.addView(
@@ -458,12 +478,16 @@ class PlayerActivity : Activity() {
             }
         }
         controlsHandler.removeCallbacks(hideControlsRunnable)
-        if (autoHide) {
+        if (autoHide && player?.isPlaying == true) {
             controlsHandler.postDelayed(hideControlsRunnable, CONTROLS_HIDE_DELAY_MS)
         }
     }
 
     private fun hideControls() {
+        controlsHandler.removeCallbacks(hideControlsRunnable)
+        if (isUserSeeking) {
+            commitPendingSeek(showControlsAfter = false)
+        }
         if (::controlsLayer.isInitialized) {
             controlsLayer.animate().cancel()
             controlsLayer.animate()
@@ -482,29 +506,29 @@ class PlayerActivity : Activity() {
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                showControls(focusTarget = playPauseButton)
-                togglePlayback()
+                showControls(autoHide = false, focusTarget = playPauseButton)
+                togglePlayback(hideControlsWhenStarting = false)
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                showControls(focusTarget = playPauseButton)
-                player?.play()
+                showControls(autoHide = false, focusTarget = playPauseButton)
+                startPlayback(hideControlsWhenStarting = false)
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                showControls(focusTarget = playPauseButton)
-                player?.pause()
+                showControls(autoHide = false, focusTarget = playPauseButton)
+                pausePlayback()
                 true
             }
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                showControls(focusTarget = progressBar)
+                showControls(autoHide = false, focusTarget = progressBar)
                 seekFromProgressKey(KeyEvent.KEYCODE_DPAD_LEFT)
                 true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                showControls(focusTarget = progressBar)
+                showControls(autoHide = false, focusTarget = progressBar)
                 seekFromProgressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
                 true
             }
@@ -524,25 +548,114 @@ class PlayerActivity : Activity() {
         return false
     }
 
-    private fun togglePlayback() {
+    private fun togglePlayback(hideControlsWhenStarting: Boolean = false) {
         player?.let { exoPlayer ->
             if (exoPlayer.isPlaying) {
-                exoPlayer.pause()
+                pausePlayback()
             } else {
-                if (exoPlayer.playbackState == Player.STATE_IDLE) exoPlayer.prepare()
-                exoPlayer.play()
+                startPlayback(hideControlsWhenStarting)
             }
         }
     }
 
+    private fun startPlayback(hideControlsWhenStarting: Boolean) {
+        val exoPlayer = player ?: return
+        if (exoPlayer.playbackState == Player.STATE_IDLE) exoPlayer.prepare()
+        exoPlayer.play()
+        if (hideControlsWhenStarting) {
+            hideControls()
+        } else {
+            showControls(focusTarget = playPauseButton)
+        }
+    }
+
+    private fun pausePlayback() {
+        player?.pause()
+        showControls(autoHide = false, focusTarget = playPauseButton)
+    }
+
     private fun seekFromProgressKey(keyCode: Int) {
         val exoPlayer = player ?: return
-        when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_LEFT -> exoPlayer.seekBack()
-            KeyEvent.KEYCODE_DPAD_RIGHT -> exoPlayer.seekForward()
+        val duration = exoPlayer.duration.takeIf { it > 0L }
+        if (duration == null) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> exoPlayer.seekBack()
+                KeyEvent.KEYCODE_DPAD_RIGHT -> exoPlayer.seekForward()
+                else -> return
+            }
+            updateProgress()
+            return
+        }
+        val stepMs = when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> -exoPlayer.seekBackIncrement.coerceAtLeast(SEEK_STEP_FALLBACK_MS)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> exoPlayer.seekForwardIncrement.coerceAtLeast(SEEK_STEP_FALLBACK_MS)
             else -> return
         }
+        val basePosition = if (isUserSeeking && pendingSeekPositionMs != C.TIME_UNSET) {
+            pendingSeekPositionMs
+        } else {
+            exoPlayer.currentPosition.coerceIn(0L, duration)
+        }
+        updatePendingSeek((basePosition + stepMs).coerceIn(0L, duration))
+        showControls(autoHide = false, focusTarget = progressBar)
+        schedulePendingSeekCommit()
+    }
+
+    private fun beginUserSeek() {
+        val exoPlayer = player ?: return
+        val duration = exoPlayer.duration.takeIf { it > 0L } ?: return
+        isUserSeeking = true
+        pendingSeekPositionMs = positionForProgress(progressBar.progress).coerceIn(0L, duration)
+        controlsHandler.removeCallbacks(commitSeekRunnable)
+        showControls(autoHide = false, focusTarget = progressBar)
+    }
+
+    private fun updatePendingSeek(positionMs: Long) {
+        val exoPlayer = player ?: return
+        val duration = exoPlayer.duration.takeIf { it > 0L } ?: return
+        val position = positionMs.coerceIn(0L, duration)
+        isUserSeeking = true
+        pendingSeekPositionMs = position
+        progressBar.progress = progressForPosition(position, duration)
+        timeText.text = "${formatTime(position)} / ${formatTime(duration)}"
+        updateQueueButtons(position)
+    }
+
+    private fun schedulePendingSeekCommit(delayMs: Long = SEEK_COMMIT_DELAY_MS) {
+        controlsHandler.removeCallbacks(commitSeekRunnable)
+        controlsHandler.postDelayed(commitSeekRunnable, delayMs)
+    }
+
+    private fun commitPendingSeek(showControlsAfter: Boolean) {
+        val exoPlayer = player ?: return
+        val target = pendingSeekPositionMs.takeIf { isUserSeeking && it != C.TIME_UNSET } ?: return
+        isUserSeeking = false
+        pendingSeekPositionMs = C.TIME_UNSET
+        controlsHandler.removeCallbacks(commitSeekRunnable)
+        exoPlayer.seekTo(target)
         updateProgress()
+        if (showControlsAfter) {
+            showControls(focusTarget = progressBar)
+        }
+    }
+
+    private fun clearPendingSeek() {
+        isUserSeeking = false
+        pendingSeekPositionMs = C.TIME_UNSET
+        controlsHandler.removeCallbacks(commitSeekRunnable)
+    }
+
+    private fun positionForProgress(progress: Int): Long {
+        val duration = player?.duration?.takeIf { it > 0L } ?: return 0L
+        return ((progress.coerceIn(0, PROGRESS_MAX).toLong() * duration) / PROGRESS_MAX)
+            .coerceIn(0L, duration)
+    }
+
+    private fun progressForPosition(positionMs: Long, durationMs: Long): Int {
+        if (durationMs <= 0L) return 0
+        return ((positionMs.coerceIn(0L, durationMs) * PROGRESS_MAX) / durationMs)
+            .toInt()
+            .coerceIn(0, PROGRESS_MAX)
     }
 
     private fun setProgressBarTint(focused: Boolean) {
@@ -586,6 +699,7 @@ class PlayerActivity : Activity() {
         val item = playbackQueue.getOrNull(index) ?: return
         saveProgress()
         pendingMediaSwitch = true
+        clearPendingSeek()
         updateQueueButtons()
         Toast.makeText(this, "正在准备 ${item.title}", Toast.LENGTH_SHORT).show()
         resolverExecutor.execute {
@@ -632,6 +746,7 @@ class PlayerActivity : Activity() {
         remotePath = path
         subtitleOptions = subtitles
         selectedSubtitleIndex = 0
+        clearPendingSeek()
         if (::titleText.isInitialized) titleText.text = title
         exoPlayer.setMediaItem(mediaItem(url))
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -720,10 +835,9 @@ class PlayerActivity : Activity() {
         speedButton.contentDescription = "切换播放速度，当前${speedLabel(speed)}"
     }
 
-    private fun updateQueueButtons() {
+    private fun updateQueueButtons(displayPositionMs: Long = player?.currentPosition ?: 0L) {
         if (!::previousButton.isInitialized || !::nextButton.isInitialized) return
-        val position = player?.currentPosition ?: 0L
-        val previousEnabled = !pendingMediaSwitch && (playbackIndex > 0 || position > 3000L)
+        val previousEnabled = !pendingMediaSwitch && (playbackIndex > 0 || displayPositionMs > 3000L)
         val nextEnabled = !pendingMediaSwitch && playbackIndex >= 0 && playbackIndex < playbackQueue.lastIndex
         previousButton.isEnabled = previousEnabled
         nextButton.isEnabled = nextEnabled
@@ -749,10 +863,21 @@ class PlayerActivity : Activity() {
         val duration = exoPlayer.duration.takeIf { it > 0L } ?: 0L
         val position = exoPlayer.currentPosition.coerceAtLeast(0L)
         val buffered = exoPlayer.bufferedPosition.coerceAtLeast(position)
-        progressBar.progress = if (duration > 0L) ((position * PROGRESS_MAX) / duration).toInt() else 0
-        progressBar.secondaryProgress = if (duration > 0L) ((buffered * PROGRESS_MAX) / duration).toInt() else 0
-        timeText.text = "${formatTime(position)} / ${formatTime(duration)}"
-        updateQueueButtons()
+        val displayPosition = if (isUserSeeking && pendingSeekPositionMs != C.TIME_UNSET) {
+            pendingSeekPositionMs.coerceAtLeast(0L)
+        } else {
+            position
+        }
+        if (!isUserSeeking) {
+            progressBar.progress = progressForPosition(displayPosition, duration)
+        }
+        progressBar.secondaryProgress = if (duration > 0L) {
+            ((buffered * PROGRESS_MAX) / duration).toInt().coerceIn(0, PROGRESS_MAX)
+        } else {
+            0
+        }
+        timeText.text = "${formatTime(displayPosition)} / ${formatTime(duration)}"
+        updateQueueButtons(displayPosition)
     }
 
     private fun formatTime(ms: Long): String {
@@ -991,7 +1116,12 @@ class PlayerActivity : Activity() {
         if (path.isBlank()) return
         val key = "playback_${path.sha256()}"
         val durationMs = exoPlayer.duration.takeIf { it > 0L } ?: 0L
-        val positionMs = if (markWatched && durationMs > 0L) durationMs else exoPlayer.currentPosition.coerceAtLeast(0L)
+        val displayPositionMs = if (isUserSeeking && pendingSeekPositionMs != C.TIME_UNSET) {
+            pendingSeekPositionMs
+        } else {
+            exoPlayer.currentPosition
+        }
+        val positionMs = if (markWatched && durationMs > 0L) durationMs else displayPositionMs.coerceAtLeast(0L)
         val watched = markWatched || (durationMs > 0L && positionMs > durationMs * 0.92f)
         prefs.edit()
             .putLong("${key}_position", positionMs)
@@ -1177,6 +1307,8 @@ class PlayerActivity : Activity() {
         const val EXTRA_QUEUE_REMOTE_PATHS = "com.focuslock.videohub.extra.QUEUE_REMOTE_PATHS"
         const val EXTRA_QUEUE_SUBTITLE_RESOURCES = "com.focuslock.videohub.extra.QUEUE_SUBTITLE_RESOURCES"
         private const val CONTROLS_HIDE_DELAY_MS = 4200L
+        private const val SEEK_COMMIT_DELAY_MS = 700L
+        private const val SEEK_STEP_FALLBACK_MS = 10_000L
         private const val PROGRESS_MAX = 1000
         private const val RESUME_THRESHOLD_MS = 30L * 1000
         private const val PREF_ALIST_TOKEN = "alist_token"
