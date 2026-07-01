@@ -62,6 +62,7 @@ class MainActivity : Activity() {
     private var selectedSubscription: SubscriptionSummary? = null
     private var currentSeries: SeriesSummary? = null
     private val tabViewIds = mutableMapOf<ContentTab, Int>()
+    private var suppressTabFocusSwitch = false
     private var focusedItem: VideoItem? = null
     private var focusedSeriesKey: String? = null
     private var focusedSubscriptionKey: String? = null
@@ -236,9 +237,16 @@ class MainActivity : Activity() {
             setOnClickListener {
                 switchToTab(tab, requestContentFocus = false)
             }
-            setOnFocusChangeListener { _, hasFocus ->
+            setOnFocusChangeListener { view, hasFocus ->
                 if (hasFocus) {
-                    switchToTab(tab, requestContentFocus = false)
+                    updateTabs()
+                    if (!suppressTabFocusSwitch) {
+                        view.post {
+                            if (view.hasFocus() && !suppressTabFocusSwitch) {
+                                switchToTab(tab, requestContentFocus = false)
+                            }
+                        }
+                    }
                 } else {
                     updateTabs()
                 }
@@ -264,7 +272,17 @@ class MainActivity : Activity() {
             val active = tab == selectedTab
             val focused = view.hasFocus()
             view.setTextColor(getColor(if (active || focused) R.color.text_primary else R.color.text_secondary))
-            view.background = tabBackground(active || focused)
+            view.background = tabBackground(focused)
+        }
+    }
+
+    private inline fun updateGridContent(block: () -> Unit) {
+        suppressTabFocusSwitch = true
+        try {
+            block()
+        } finally {
+            suppressTabFocusSwitch = false
+            updateTabs()
         }
     }
 
@@ -436,11 +454,13 @@ class MainActivity : Activity() {
             if (requestContentFocus) posterGrid.post { focusSelectedTab() }
             return
         }
-        if (posterGrid.adapter !== episodeAdapter) {
-            posterGrid.adapter = episodeAdapter
+        updateGridContent {
+            if (posterGrid.adapter !== episodeAdapter) {
+                posterGrid.adapter = episodeAdapter
+            }
+            (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = EPISODE_GRID_COLUMNS
+            episodeAdapter.submit(recent)
         }
-        (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = EPISODE_GRID_COLUMNS
-        episodeAdapter.submit(recent)
         if (requestContentFocus) {
             posterGrid.post {
                 (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(0, 0)
@@ -463,11 +483,13 @@ class MainActivity : Activity() {
             if (requestContentFocus) posterGrid.post { focusSelectedTab() }
             return
         }
-        if (posterGrid.adapter !== seriesAdapter) {
-            posterGrid.adapter = seriesAdapter
+        updateGridContent {
+            if (posterGrid.adapter !== seriesAdapter) {
+                posterGrid.adapter = seriesAdapter
+            }
+            (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = POSTER_GRID_COLUMNS
+            seriesAdapter.submit(values)
         }
-        (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = POSTER_GRID_COLUMNS
-        seriesAdapter.submit(values)
         if (requestContentFocus) {
             posterGrid.post {
                 val targetIndex = focusedSeriesKey
@@ -490,11 +512,13 @@ class MainActivity : Activity() {
             posterGrid.post { focusSelectedTab() }
             return
         }
-        if (posterGrid.adapter !== subscriptionAdapter) {
-            posterGrid.adapter = subscriptionAdapter
+        updateGridContent {
+            if (posterGrid.adapter !== subscriptionAdapter) {
+                posterGrid.adapter = subscriptionAdapter
+            }
+            (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = POSTER_GRID_COLUMNS
+            subscriptionAdapter.submit(library.subscriptions)
         }
-        (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = POSTER_GRID_COLUMNS
-        subscriptionAdapter.submit(library.subscriptions)
         posterGrid.post {
             val targetIndex = focusedSubscriptionKey
                 ?.let { key -> library.subscriptions.indexOfFirst { it.key == key } }
@@ -548,11 +572,13 @@ class MainActivity : Activity() {
         focusedItem = null
         status.text = "${series.items.size} 个视频 · 返回键回到集合"
 
-        if (posterGrid.adapter !== episodeAdapter) {
-            posterGrid.adapter = episodeAdapter
+        updateGridContent {
+            if (posterGrid.adapter !== episodeAdapter) {
+                posterGrid.adapter = episodeAdapter
+            }
+            (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = EPISODE_GRID_COLUMNS
+            episodeAdapter.submit(series.items)
         }
-        (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = EPISODE_GRID_COLUMNS
-        episodeAdapter.submit(series.items)
         posterGrid.post {
             (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(0, 0)
             posterGrid.post { focusChildAt(0) }
