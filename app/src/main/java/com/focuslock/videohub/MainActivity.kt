@@ -100,6 +100,13 @@ class MainActivity : Activity() {
         if (library.items.isNotEmpty()) renderCurrentView()
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && handleGridBoundaryKey(event.keyCode)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (currentSeries != null) {
@@ -136,8 +143,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(getColor(R.color.surface_dark))
             setPadding(dp(42), dp(28), dp(42), dp(24))
-            clipChildren = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
         }
 
         val header = LinearLayout(this).apply {
@@ -217,8 +224,8 @@ class MainActivity : Activity() {
         }
 
         val contentFrame = FrameLayout(this).apply {
-            clipChildren = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
             addView(posterGrid, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -313,6 +320,54 @@ class MainActivity : Activity() {
 
     private fun selectedTabViewId(): Int =
         tabViewIds[selectedTab] ?: View.NO_ID
+
+    private fun applyCardFocusTargets(card: View, adapterPosition: Int) {
+        if (adapterPosition == RecyclerView.NO_POSITION) return
+        val spanCount = (posterGrid.layoutManager as? GridLayoutManager)?.spanCount ?: POSTER_GRID_COLUMNS
+        val itemCount = posterGrid.adapter?.itemCount ?: return
+        if (itemCount <= 0) return
+
+        card.nextFocusUpId = if (adapterPosition < spanCount) selectedTabViewId() else View.NO_ID
+        card.nextFocusLeftId = if (adapterPosition % spanCount == 0) card.id else View.NO_ID
+        card.nextFocusRightId = if (
+            adapterPosition % spanCount == spanCount - 1 ||
+            adapterPosition == itemCount - 1
+        ) {
+            card.id
+        } else {
+            View.NO_ID
+        }
+        card.nextFocusDownId = if (adapterPosition + spanCount >= itemCount) card.id else View.NO_ID
+    }
+
+    private fun handleGridBoundaryKey(keyCode: Int): Boolean {
+        if (!::posterGrid.isInitialized || posterGrid.visibility != View.VISIBLE) return false
+        if (keyCode !in GRID_NAVIGATION_KEYS) return false
+        val focused = currentFocus ?: return false
+        val itemView = posterGrid.findContainingItemView(focused) ?: return false
+        val adapterPosition = posterGrid.getChildAdapterPosition(itemView)
+        if (adapterPosition == RecyclerView.NO_POSITION) return false
+        val spanCount = (posterGrid.layoutManager as? GridLayoutManager)?.spanCount ?: POSTER_GRID_COLUMNS
+        val itemCount = posterGrid.adapter?.itemCount ?: return false
+        if (itemCount <= 0) return false
+
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                if (adapterPosition < spanCount) {
+                    focusSelectedTab()
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> adapterPosition % spanCount == 0
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                adapterPosition % spanCount == spanCount - 1 || adapterPosition == itemCount - 1
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> adapterPosition + spanCount >= itemCount
+            else -> false
+        }
+    }
 
     private fun handleCardNavigationKey(adapterPosition: Int, keyCode: Int, event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return false
@@ -677,6 +732,7 @@ class MainActivity : Activity() {
                 )
             }
         }.apply {
+            id = View.generateViewId()
             isFocusable = true
             isClickable = true
             background = panelBackground(false)
@@ -781,7 +837,7 @@ class MainActivity : Activity() {
 
         override fun onBindViewHolder(holder: SeriesViewHolder, position: Int) {
             val series = values[position]
-            holder.bind(series)
+            holder.bind(series, position)
         }
 
         override fun onViewRecycled(holder: SeriesViewHolder) {
@@ -790,13 +846,13 @@ class MainActivity : Activity() {
     }
 
     private inner class SeriesViewHolder(private val card: SeriesCardView) : RecyclerView.ViewHolder(card.root) {
-        fun bind(series: SeriesSummary) {
+        fun bind(series: SeriesSummary, adapterPosition: Int) {
             card.poster.setImageDrawable(null)
             card.duration.visibility = View.GONE
             loadPoster(series.posterUrl, card.poster, dp(600), dp(338))
             card.title.text = series.title
             card.meta.text = collectionMeta(series)
-            card.root.nextFocusUpId = selectedTabViewId()
+            applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
@@ -852,7 +908,7 @@ class MainActivity : Activity() {
             SubscriptionViewHolder(subscriptionCardView())
 
         override fun onBindViewHolder(holder: SubscriptionViewHolder, position: Int) {
-            holder.bind(values[position])
+            holder.bind(values[position], position)
         }
 
         override fun onViewRecycled(holder: SubscriptionViewHolder) {
@@ -862,13 +918,13 @@ class MainActivity : Activity() {
 
     private inner class SubscriptionViewHolder(private val card: SubscriptionCardView) :
         RecyclerView.ViewHolder(card.root) {
-        fun bind(subscription: SubscriptionSummary) {
+        fun bind(subscription: SubscriptionSummary, adapterPosition: Int) {
             card.poster.setImageDrawable(null)
             card.duration.visibility = View.GONE
             loadPoster(subscription.posterUrl, card.poster, dp(600), dp(338))
             card.title.text = subscription.title
             card.meta.text = sourceGroupMeta(subscription)
-            card.root.nextFocusUpId = selectedTabViewId()
+            applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
@@ -930,7 +986,7 @@ class MainActivity : Activity() {
             EpisodeViewHolder(episodeCardView())
 
         override fun onBindViewHolder(holder: EpisodeViewHolder, position: Int) {
-            holder.bind(values[position])
+            holder.bind(values[position], position)
         }
 
         override fun onViewRecycled(holder: EpisodeViewHolder) {
@@ -939,7 +995,7 @@ class MainActivity : Activity() {
     }
 
     private inner class EpisodeViewHolder(private val card: EpisodeCardView) : RecyclerView.ViewHolder(card.root) {
-        fun bind(item: VideoItem) {
+        fun bind(item: VideoItem, adapterPosition: Int) {
             card.poster.setImageDrawable(null)
             loadPoster(item.thumbnailUrl, card.poster, dp(600), dp(338))
             card.title.text = item.title
@@ -947,7 +1003,7 @@ class MainActivity : Activity() {
             card.duration.text = formatVideoTileDuration(item.durationSeconds)
             card.duration.visibility = if (item.durationSeconds > 0L) View.VISIBLE else View.GONE
             card.progress.visibility = if (pendingPlaybackPath == item.remotePath) View.VISIBLE else View.GONE
-            card.root.nextFocusUpId = selectedTabViewId()
+            applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
@@ -2515,6 +2571,12 @@ class MainActivity : Activity() {
         private const val VIEW_TYPE_SERIES = 1
         private const val VIEW_TYPE_EPISODE = 2
         private const val VIEW_TYPE_SUBSCRIPTION = 3
+        private val GRID_NAVIGATION_KEYS = setOf(
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_DPAD_LEFT,
+            KeyEvent.KEYCODE_DPAD_RIGHT,
+        )
         private const val VIDEO_SCOPE_KIND_ARCHIVE_115 = "archive115"
         private const val SOURCE_ARCHIVE_115 = "__archive_115"
         private const val SOURCE_ARCHIVE_115_LABEL = "115网盘"
