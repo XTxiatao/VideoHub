@@ -87,11 +87,6 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    override fun onStop() {
-        releasePosterBitmaps()
-        super.onStop()
-    }
-
     override fun onResume() {
         super.onResume()
         if (library.items.isNotEmpty()) renderCurrentView()
@@ -1246,7 +1241,6 @@ class MainActivity : Activity() {
         }
         val playbackQueue = playbackQueueFor(item)
         status.text = libraryStatus()
-        releasePosterBitmaps()
         startActivity(
             Intent(this, PlayerActivity::class.java)
                 .putExtra(PlayerActivity.EXTRA_TITLE, item.title)

@@ -26,7 +26,6 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
-import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -206,10 +205,6 @@ class PlayerActivity : Activity() {
                     updateSubtitleButton()
                 }
 
-                override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
-                    updateSelectedPlaybackSpeedFromPlayer(playbackParameters.speed)
-                    updateSpeedButton()
-                }
             })
             if (initialUrl.isBlank()) {
                 controlsLayer.visibility = View.GONE
@@ -856,7 +851,7 @@ class PlayerActivity : Activity() {
     private fun applySelectedPlaybackSpeed(exoPlayer: ExoPlayer?) {
         exoPlayer ?: return
         val speed = playbackSpeedOptions[selectedPlaybackSpeedIndex]
-        exoPlayer.playbackParameters = PlaybackParameters(speed, 1f)
+        exoPlayer.setPlaybackSpeed(speed)
     }
 
     private fun cyclePlaybackLoopMode() {
@@ -1320,10 +1315,6 @@ class PlayerActivity : Activity() {
         val speed = playbackSpeedOptions[selectedPlaybackSpeedIndex]
         speedButton.text = speedButtonLabel(speed)
         speedButton.contentDescription = "切换播放速度，当前${speedLabel(speed)}"
-    }
-
-    private fun updateSelectedPlaybackSpeedFromPlayer(speed: Float) {
-        selectedPlaybackSpeedIndex = playbackSpeedOptions.indexOfClosestSpeed(speed)
     }
 
     private fun updateLoopModeButton() {
