@@ -50,6 +50,8 @@ class PlayerActivity : Activity() {
     private var selectedSubtitleIndex: Int = 0
     private var playbackQueue: List<QueueItem> = emptyList()
     private var playbackIndex: Int = -1
+    private var currentSourceLanguage: String = ""
+    private var playbackLoopMode: PlaybackLoopMode = PlaybackLoopMode.SEQUENTIAL
     private var pendingMediaSwitch: Boolean = false
     private var subtitleButton: ImageButton? = null
     private lateinit var playerView: PlayerView
@@ -57,6 +59,7 @@ class PlayerActivity : Activity() {
     private lateinit var titleText: TextView
     private lateinit var playPauseButton: ImageButton
     private lateinit var speedButton: TextView
+    private lateinit var loopModeButton: ImageButton
     private lateinit var previousButton: ImageButton
     private lateinit var nextButton: ImageButton
     private lateinit var progressBar: SeekBar
@@ -81,6 +84,11 @@ class PlayerActivity : Activity() {
         currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         val url = intent.getStringExtra(EXTRA_URL).orEmpty()
         remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
+        currentSourceLanguage = intent.getStringExtra(EXTRA_SOURCE_LANGUAGE).orEmpty()
+        playbackLoopMode = PlaybackLoopMode.fromStorageValue(
+            getSharedPreferences(PLAYBACK_PREFS_NAME, MODE_PRIVATE)
+                .getString(KEY_LOOP_MODE, PlaybackLoopMode.SEQUENTIAL.storageValue),
+        )
         val startPositionMs = intent.getLongExtra(EXTRA_START_POSITION_MS, 0L)
         if (url.isBlank()) {
             Toast.makeText(this, "播放地址为空", Toast.LENGTH_LONG).show()
@@ -95,8 +103,15 @@ class PlayerActivity : Activity() {
 
         val subtitleUris = intent.getStringArrayListExtra(EXTRA_SUBTITLE_URIS).orEmpty()
         val subtitleLabels = intent.getStringArrayListExtra(EXTRA_SUBTITLE_LABELS).orEmpty()
+        val subtitleLanguages = intent.getStringArrayListExtra(EXTRA_SUBTITLE_LANGUAGES).orEmpty()
         val subtitleExtensions = intent.getStringArrayListExtra(EXTRA_SUBTITLE_EXTENSIONS).orEmpty()
-        subtitleOptions = buildSubtitleOptions(subtitleUris, subtitleLabels, subtitleExtensions)
+        subtitleOptions = buildSubtitleOptions(
+            uris = subtitleUris,
+            labels = subtitleLabels,
+            languages = subtitleLanguages,
+            extensions = subtitleExtensions,
+            sourceLanguage = currentSourceLanguage,
+        )
 
         playerView = PlayerView(this).apply {
             useController = false
@@ -121,11 +136,13 @@ class PlayerActivity : Activity() {
             )
         })
         updateSubtitleButton()
+        updateLoopModeButton()
         updateQueueButtons()
         showControls(focusTarget = playPauseButton)
 
         player = ExoPlayer.Builder(this).build().also { exoPlayer ->
             playerView.player = exoPlayer
+            applyLoopMode(exoPlayer)
             exoPlayer.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
                     saveProgress()
@@ -140,7 +157,7 @@ class PlayerActivity : Activity() {
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_ENDED) {
-                        saveProgress(markWatched = true)
+                        handlePlaybackEnded()
                     }
                     updateProgress()
                     updateQueueButtons()
@@ -161,7 +178,15 @@ class PlayerActivity : Activity() {
                     updateSubtitleButton()
                 }
             })
-            setMedia(exoPlayer, currentTitle, remotePath, url, subtitleOptions, startPositionMs)
+            setMedia(
+                exoPlayer = exoPlayer,
+                title = currentTitle,
+                path = remotePath,
+                sourceLanguage = currentSourceLanguage,
+                url = url,
+                subtitles = subtitleOptions,
+                startPositionMs = startPositionMs,
+            )
         }
         controlsHandler.post(updateProgressRunnable)
     }
@@ -191,7 +216,7 @@ class PlayerActivity : Activity() {
             if (focused === progressBar &&
                 (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
             ) {
-                seekFromProgressKey(keyCode)
+                seekFromProgressKey(keyCode, immediate = (event?.repeatCount ?: 0) == 0)
                 return true
             }
             if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
@@ -211,13 +236,13 @@ class PlayerActivity : Activity() {
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
                 showControls(focusTarget = progressBar)
-                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_LEFT)
+                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_LEFT, immediate = true)
                 true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
                 showControls(focusTarget = progressBar)
-                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_RIGHT, immediate = true)
                 true
             }
             KeyEvent.KEYCODE_DPAD_CENTER,
@@ -238,6 +263,17 @@ class PlayerActivity : Activity() {
             }
             else -> super.onKeyDown(keyCode, event)
         }
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (currentFocus === progressBar &&
+            isUserSeeking &&
+            (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
+        ) {
+            commitPendingSeek(showControlsAfter = true)
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     override fun onBackPressed() {
@@ -396,6 +432,17 @@ class PlayerActivity : Activity() {
                 }
                 addView(speedButton, controlLayoutParams())
 
+                loopModeButton = controlIconButton(
+                    icon = loopModeIconRes(playbackLoopMode),
+                    description = "切换循环模式",
+                ).apply {
+                    setOnClickListener {
+                        cyclePlaybackLoopMode()
+                        showControls()
+                    }
+                }
+                addView(loopModeButton, controlLayoutParams())
+
                 subtitleButton = controlIconButton(
                     icon = androidx.media3.ui.R.drawable.exo_ic_subtitle_on,
                     description = "字幕关闭",
@@ -523,13 +570,11 @@ class PlayerActivity : Activity() {
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
                 showControls(autoHide = false, focusTarget = progressBar)
-                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_LEFT)
                 true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
                 showControls(autoHide = false, focusTarget = progressBar)
-                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
                 true
             }
             else -> {
@@ -574,16 +619,18 @@ class PlayerActivity : Activity() {
         showControls(autoHide = false, focusTarget = playPauseButton)
     }
 
-    private fun seekFromProgressKey(keyCode: Int) {
+    private fun seekFromProgressKey(keyCode: Int, immediate: Boolean) {
         val exoPlayer = player ?: return
         val duration = exoPlayer.duration.takeIf { it > 0L }
         if (duration == null) {
-            when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT -> exoPlayer.seekBack()
-                KeyEvent.KEYCODE_DPAD_RIGHT -> exoPlayer.seekForward()
-                else -> return
+            if (immediate) {
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> exoPlayer.seekBack()
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> exoPlayer.seekForward()
+                    else -> return
+                }
+                updateProgress()
             }
-            updateProgress()
             return
         }
         val stepMs = when (keyCode) {
@@ -596,9 +643,15 @@ class PlayerActivity : Activity() {
         } else {
             exoPlayer.currentPosition.coerceIn(0L, duration)
         }
-        updatePendingSeek((basePosition + stepMs).coerceIn(0L, duration))
+        val target = (basePosition + stepMs).coerceIn(0L, duration)
+        if (immediate) {
+            clearPendingSeek()
+            exoPlayer.seekTo(target)
+            updateProgress()
+        } else {
+            updatePendingSeek(target)
+        }
         showControls(autoHide = false, focusTarget = progressBar)
-        schedulePendingSeekCommit()
     }
 
     private fun beginUserSeek() {
@@ -677,11 +730,34 @@ class PlayerActivity : Activity() {
         Toast.makeText(this, "播放速度 ${speedLabel(next)}", Toast.LENGTH_SHORT).show()
     }
 
+    private fun cyclePlaybackLoopMode() {
+        val currentIndex = PlaybackLoopMode.entries.indexOf(playbackLoopMode).coerceAtLeast(0)
+        setPlaybackLoopMode(PlaybackLoopMode.entries[(currentIndex + 1) % PlaybackLoopMode.entries.size])
+    }
+
+    private fun setPlaybackLoopMode(mode: PlaybackLoopMode) {
+        playbackLoopMode = mode
+        getSharedPreferences(PLAYBACK_PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LOOP_MODE, mode.storageValue)
+            .apply()
+        player?.let(::applyLoopMode)
+        updateLoopModeButton()
+        updateQueueButtons()
+        Toast.makeText(this, "循环模式 ${mode.label}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun applyLoopMode(exoPlayer: ExoPlayer) {
+        exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
+    }
+
     private fun playPrevious() {
         if (pendingMediaSwitch) return
         val exoPlayer = player ?: return
         if (playbackIndex > 0) {
             playQueueItem(playbackIndex - 1)
+        } else if (playbackLoopMode == PlaybackLoopMode.LIST_LOOP && playbackQueue.size > 1) {
+            playQueueItem(playbackQueue.lastIndex)
         } else if (exoPlayer.currentPosition > 3000L) {
             exoPlayer.seekTo(0L)
             updateProgress()
@@ -692,6 +768,8 @@ class PlayerActivity : Activity() {
         if (pendingMediaSwitch) return
         if (playbackIndex >= 0 && playbackIndex < playbackQueue.lastIndex) {
             playQueueItem(playbackIndex + 1)
+        } else if (playbackLoopMode == PlaybackLoopMode.LIST_LOOP && playbackQueue.isNotEmpty()) {
+            playQueueItem(0)
         }
     }
 
@@ -705,7 +783,7 @@ class PlayerActivity : Activity() {
         resolverExecutor.execute {
             val result = runCatching {
                 val playbackUrl = AListClient(AListConfig(), prefs).playbackUrlFor(item.remotePath)
-                val subtitles = sortSubtitlesForSelection(cachedSubtitles(item.subtitleResources))
+                val subtitles = sortSubtitlesForSelection(cachedSubtitles(item.subtitleResources), item.sourceLanguage)
                 PlaybackLaunch(playbackUrl, subtitles)
             }
             controlsHandler.post {
@@ -717,6 +795,7 @@ class PlayerActivity : Activity() {
                         exoPlayer = player ?: return@onSuccess,
                         title = item.title,
                         path = item.remotePath,
+                        sourceLanguage = item.sourceLanguage,
                         url = launch.playbackUrl,
                         subtitles = launch.subtitles.toSubtitleOptions(),
                         startPositionMs = startPositionMs,
@@ -738,12 +817,14 @@ class PlayerActivity : Activity() {
         exoPlayer: ExoPlayer,
         title: String,
         path: String,
+        sourceLanguage: String,
         url: String,
         subtitles: List<SubtitleOption>,
         startPositionMs: Long,
     ) {
         currentTitle = title
         remotePath = path
+        currentSourceLanguage = sourceLanguage
         subtitleOptions = subtitles
         selectedSubtitleIndex = 0
         clearPendingSeek()
@@ -759,11 +840,46 @@ class PlayerActivity : Activity() {
         if (startPositionMs > 0L) exoPlayer.seekTo(startPositionMs)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+        applyLoopMode(exoPlayer)
         updateSpeedButton()
+        updateLoopModeButton()
         updateSubtitleButton()
         updateQueueButtons()
         updatePlayPauseButton()
         updateProgress()
+    }
+
+    private fun handlePlaybackEnded() {
+        if (pendingMediaSwitch) return
+        saveProgress(markWatched = true)
+        when (playbackLoopMode) {
+            PlaybackLoopMode.SINGLE_EXIT -> exitPlaybackAfterEnded()
+            PlaybackLoopMode.LIST_LOOP -> {
+                when {
+                    playbackQueue.isEmpty() -> exitPlaybackAfterEnded()
+                    playbackIndex in 0 until playbackQueue.lastIndex -> playQueueItem(playbackIndex + 1)
+                    playbackQueue.size > 1 -> playQueueItem(0)
+                    else -> player?.let { exoPlayer ->
+                        exoPlayer.seekTo(0L)
+                        exoPlayer.play()
+                    }
+                }
+            }
+            PlaybackLoopMode.SEQUENTIAL -> {
+                if (playbackIndex >= 0 && playbackIndex < playbackQueue.lastIndex) {
+                    playQueueItem(playbackIndex + 1)
+                } else {
+                    exitPlaybackAfterEnded()
+                }
+            }
+        }
+    }
+
+    private fun exitPlaybackAfterEnded() {
+        playerView.keepScreenOn = false
+        window.decorView.keepScreenOn = false
+        player?.pause()
+        finish()
     }
 
     private fun toggleSubtitles() {
@@ -835,10 +951,20 @@ class PlayerActivity : Activity() {
         speedButton.contentDescription = "切换播放速度，当前${speedLabel(speed)}"
     }
 
+    private fun updateLoopModeButton() {
+        if (!::loopModeButton.isInitialized) return
+        loopModeButton.setImageResource(loopModeIconRes(playbackLoopMode))
+        loopModeButton.contentDescription = "切换循环模式，当前${playbackLoopMode.label}"
+        loopModeButton.isEnabled = player != null
+        loopModeButton.alpha = if (player != null) 1f else 0.55f
+    }
+
     private fun updateQueueButtons(displayPositionMs: Long = player?.currentPosition ?: 0L) {
         if (!::previousButton.isInitialized || !::nextButton.isInitialized) return
-        val previousEnabled = !pendingMediaSwitch && (playbackIndex > 0 || displayPositionMs > 3000L)
-        val nextEnabled = !pendingMediaSwitch && playbackIndex >= 0 && playbackIndex < playbackQueue.lastIndex
+        val loopCanWrap = playbackLoopMode == PlaybackLoopMode.LIST_LOOP && playbackQueue.size > 1
+        val previousEnabled = !pendingMediaSwitch && (playbackIndex > 0 || loopCanWrap || displayPositionMs > 3000L)
+        val nextEnabled = !pendingMediaSwitch &&
+            ((playbackIndex >= 0 && playbackIndex < playbackQueue.lastIndex) || loopCanWrap)
         previousButton.isEnabled = previousEnabled
         nextButton.isEnabled = nextEnabled
         previousButton.alpha = if (previousEnabled) 1f else 0.42f
@@ -958,26 +1084,32 @@ class PlayerActivity : Activity() {
     private fun buildSubtitleOptions(
         uris: List<String>,
         labels: List<String>,
+        languages: List<String>,
         extensions: List<String>,
+        sourceLanguage: String,
     ): List<SubtitleOption> =
         uris.mapIndexedNotNull { index, uri ->
             val extension = extensions.getOrNull(index).orEmpty()
             if (subtitleMimeType(extension) == null) return@mapIndexedNotNull null
             val label = labels.getOrNull(index).orEmpty().ifBlank { "字幕 ${index + 1}" }
+            val language = languages.getOrNull(index).orEmpty().ifBlank { languageFromLabel(label) }
             SubtitleOption(
                 uri = uri,
                 label = label,
                 extension = extension,
-                language = languageFromLabel(label),
+                language = language,
             )
         }.sortedWith(
-            compareBy<SubtitleOption> { subtitleLanguageRank(it.label) }
+            compareBy<SubtitleOption> { subtitleLanguageRank(it.language, it.label, sourceLanguage) }
                 .thenBy { it.label.lowercase() },
         )
 
-    private fun sortSubtitlesForSelection(files: List<SubtitleFile>): List<SubtitleFile> =
+    private fun sortSubtitlesForSelection(
+        files: List<SubtitleFile>,
+        sourceLanguage: String = currentSourceLanguage,
+    ): List<SubtitleFile> =
         files.sortedWith(
-            compareBy<SubtitleFile> { subtitleLanguageRank(it.label) }
+            compareBy<SubtitleFile> { subtitleLanguageRank(it.language, it.label, sourceLanguage) }
                 .thenBy { it.label.lowercase() },
         )
 
@@ -985,7 +1117,9 @@ class PlayerActivity : Activity() {
         buildSubtitleOptions(
             uris = map { it.uri },
             labels = map { it.label },
+            languages = map { it.language },
             extensions = map { it.extension },
+            sourceLanguage = currentSourceLanguage,
         )
 
     private fun subtitleMimeType(extension: String): String? =
@@ -1009,17 +1143,27 @@ class PlayerActivity : Activity() {
         }
     }
 
-    private fun subtitleLanguageRank(label: String): Int {
-        val normalized = label.lowercase()
-        if (Regex("""(^|[._\-\s\[\]()])en(g|glish)?([._\-\s\[\]()]|$)""").containsMatchIn(normalized) ||
-            "english" in normalized
+    private fun subtitleLanguageRank(language: String, label: String, sourceLanguage: String): Int {
+        val normalizedLanguage = normalizeLanguage(language)
+        val normalizedSource = normalizeLanguage(sourceLanguage)
+        if (normalizedSource.isNotBlank() && normalizedLanguage == normalizedSource) return 0
+        if (normalizedLanguage == "en") return 1
+        val normalizedLabel = label.lowercase()
+        if (Regex("""(^|[._\-\s\[\]()])en(g|glish)?([._\-\s\[\]()]|$)""").containsMatchIn(normalizedLabel) ||
+            "english" in normalizedLabel
         ) {
-            return 0
+            return 1
         }
-        if (listOf("zh", "chs", "cht", "chi", "chinese", "简", "繁", "中字", "中文").any { it in normalized }) {
+        if (normalizedLanguage.startsWith("zh")) {
+            return 3
+        }
+        if (listOf("zh", "chs", "cht", "chi", "chinese", "简", "繁", "中字", "中文").any { it in normalizedLabel }) {
+            return 3
+        }
+        if (normalizedLanguage.isNotBlank()) {
             return 2
         }
-        return 1
+        return 2
     }
 
     private fun normalizeLanguage(language: String): String =
@@ -1035,45 +1179,89 @@ class PlayerActivity : Activity() {
     private fun queueFromIntent(fallbackTitle: String, fallbackPath: String): List<QueueItem> {
         val titles = intent.getStringArrayListExtra(EXTRA_QUEUE_TITLES).orEmpty()
         val paths = intent.getStringArrayListExtra(EXTRA_QUEUE_REMOTE_PATHS).orEmpty()
+        val sourceLanguages = intent.getStringArrayListExtra(EXTRA_QUEUE_SOURCE_LANGUAGES).orEmpty()
         val subtitleJsonValues = intent.getStringArrayListExtra(EXTRA_QUEUE_SUBTITLE_RESOURCES).orEmpty()
         val values = paths.mapIndexedNotNull { index, path ->
             if (path.isBlank()) return@mapIndexedNotNull null
             QueueItem(
                 title = titles.getOrNull(index).orEmpty().ifBlank { path.substringAfterLast('/') },
                 remotePath = path,
-                subtitleResources = parseStringArray(subtitleJsonValues.getOrNull(index).orEmpty()),
+                sourceLanguage = sourceLanguages.getOrNull(index).orEmpty(),
+                subtitleResources = parseSubtitleResources(subtitleJsonValues.getOrNull(index).orEmpty()),
             )
         }
         if (values.isNotEmpty()) return values
-        return listOf(QueueItem(fallbackTitle, fallbackPath, emptyList()))
+        return listOf(QueueItem(fallbackTitle, fallbackPath, currentSourceLanguage, emptyList()))
     }
 
-    private fun parseStringArray(json: String): List<String> {
+    private fun parseSubtitleResources(json: String): List<SubtitleResource> {
         val values = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
         return buildList {
             for (index in 0 until values.length()) {
-                values.optString(index).trim().takeIf { it.isNotBlank() }?.let(::add)
+                when (val value = values.opt(index)) {
+                    is String -> subtitleResourceFromPath(value, index)?.let(::add)
+                    is JSONObject -> subtitleResourceFromObject(value, index)?.let(::add)
+                }
             }
         }
     }
 
-    private fun cachedSubtitles(resources: List<String>): List<SubtitleFile> {
+    private fun subtitleResourceFromObject(item: JSONObject, index: Int): SubtitleResource? {
+        val uri = item.optString("url").trim()
+            .ifBlank { item.optString("path").trim() }
+            .ifBlank { item.optString("uri").trim() }
+            .ifBlank { item.optString("remotePath").trim() }
+        if (uri.isBlank()) return null
+        val format = item.optString("format").trim()
+            .ifBlank { item.optString("extension").trim() }
+            .ifBlank { uri.fileExtension().ifBlank { "srt" } }
+        val language = item.optString("language").trim()
+            .ifBlank { item.optString("lang").trim() }
+        val label = item.optString("label").trim()
+            .ifBlank { item.optString("name").trim() }
+            .ifBlank { language.ifBlank { uri.displayName().ifBlank { "字幕 ${index + 1}" } } }
+        return SubtitleResource(
+            uri = uri,
+            label = label,
+            language = language.ifBlank { languageFromLabel(label) },
+            format = format,
+        )
+    }
+
+    private fun subtitleResourceFromPath(path: String, index: Int): SubtitleResource? {
+        val uri = path.trim()
+        if (uri.isBlank()) return null
+        val label = uri.displayName().ifBlank { "字幕 ${index + 1}" }
+        return SubtitleResource(
+            uri = uri,
+            label = label,
+            language = languageFromLabel(label),
+            format = uri.fileExtension().ifBlank { "srt" },
+        )
+    }
+
+    private fun cachedSubtitles(resources: List<SubtitleResource>): List<SubtitleFile> {
         if (resources.isEmpty()) return emptyList()
         val client = AListClient(AListConfig(), prefs)
         return resources.mapNotNull { resource ->
             runCatching {
-                val extension = resource.fileExtension().ifBlank { "srt" }
-                val target = cacheFile("subtitles", resource, extension)
+                val extension = resource.format.ifBlank { resource.uri.fileExtension() }.ifBlank { "srt" }
+                val target = cacheFile("subtitles", resource.uri, extension)
                 if (!target.isFile || target.length() <= 0L) {
-                    val resolvedUrl = if (resource.startsWith("http://") || resource.startsWith("https://")) {
-                        resource
+                    val resolvedUrl = if (resource.uri.startsWith("http://") || resource.uri.startsWith("https://")) {
+                        resource.uri
                     } else {
-                        client.resolveResourceUrl(resource)
+                        client.resolveResourceUrl(resource.uri)
                     }
                     if (resolvedUrl.isBlank()) return@runCatching null
                     downloadUrlToFile(resolvedUrl, target)
                 }
-                SubtitleFile(resource.displayName(), Uri.fromFile(target).toString(), extension)
+                SubtitleFile(
+                    label = resource.label.ifBlank { resource.uri.displayName() },
+                    uri = Uri.fromFile(target).toString(),
+                    extension = extension,
+                    language = resource.language.ifBlank { languageFromLabel(resource.label) },
+                )
             }.getOrNull()
         }
     }
@@ -1146,6 +1334,13 @@ class PlayerActivity : Activity() {
     private fun speedButtonLabel(speed: Float): String =
         speedLabel(playbackSpeedOptions[playbackSpeedOptions.indexOfClosestSpeed(speed)])
 
+    private fun loopModeIconRes(mode: PlaybackLoopMode): Int =
+        when (mode) {
+            PlaybackLoopMode.SEQUENTIAL -> R.drawable.ic_sequence_playback
+            PlaybackLoopMode.LIST_LOOP -> R.drawable.ic_repeat
+            PlaybackLoopMode.SINGLE_EXIT -> R.drawable.ic_repeat_one
+        }
+
     private fun String.sha256(): String =
         MessageDigest.getInstance("SHA-256")
             .digest(toByteArray(StandardCharsets.UTF_8))
@@ -1163,7 +1358,8 @@ class PlayerActivity : Activity() {
     private data class QueueItem(
         val title: String,
         val remotePath: String,
-        val subtitleResources: List<String>,
+        val sourceLanguage: String,
+        val subtitleResources: List<SubtitleResource>,
     )
 
     private data class SubtitleOption(
@@ -1177,12 +1373,31 @@ class PlayerActivity : Activity() {
         val label: String,
         val uri: String,
         val extension: String,
+        val language: String,
+    )
+
+    private data class SubtitleResource(
+        val uri: String,
+        val label: String,
+        val language: String,
+        val format: String,
     )
 
     private data class PlaybackLaunch(
         val playbackUrl: String,
         val subtitles: List<SubtitleFile>,
     )
+
+    private enum class PlaybackLoopMode(val storageValue: String, val label: String) {
+        SEQUENTIAL("sequential", "顺序播放"),
+        LIST_LOOP("list_loop", "列表循环"),
+        SINGLE_EXIT("single_exit", "单视频播完退出");
+
+        companion object {
+            fun fromStorageValue(value: String?): PlaybackLoopMode =
+                entries.firstOrNull { it.storageValue == value } ?: SEQUENTIAL
+        }
+    }
 
     private data class AListConfig(
         val baseUrls: List<String> = listOf(
@@ -1300,11 +1515,14 @@ class PlayerActivity : Activity() {
         const val EXTRA_URL = "com.focuslock.videohub.extra.URL"
         const val EXTRA_REMOTE_PATH = "com.focuslock.videohub.extra.REMOTE_PATH"
         const val EXTRA_START_POSITION_MS = "com.focuslock.videohub.extra.START_POSITION_MS"
+        const val EXTRA_SOURCE_LANGUAGE = "com.focuslock.videohub.extra.SOURCE_LANGUAGE"
         const val EXTRA_SUBTITLE_URIS = "com.focuslock.videohub.extra.SUBTITLE_URIS"
         const val EXTRA_SUBTITLE_LABELS = "com.focuslock.videohub.extra.SUBTITLE_LABELS"
+        const val EXTRA_SUBTITLE_LANGUAGES = "com.focuslock.videohub.extra.SUBTITLE_LANGUAGES"
         const val EXTRA_SUBTITLE_EXTENSIONS = "com.focuslock.videohub.extra.SUBTITLE_EXTENSIONS"
         const val EXTRA_QUEUE_TITLES = "com.focuslock.videohub.extra.QUEUE_TITLES"
         const val EXTRA_QUEUE_REMOTE_PATHS = "com.focuslock.videohub.extra.QUEUE_REMOTE_PATHS"
+        const val EXTRA_QUEUE_SOURCE_LANGUAGES = "com.focuslock.videohub.extra.QUEUE_SOURCE_LANGUAGES"
         const val EXTRA_QUEUE_SUBTITLE_RESOURCES = "com.focuslock.videohub.extra.QUEUE_SUBTITLE_RESOURCES"
         private const val CONTROLS_HIDE_DELAY_MS = 4200L
         private const val SEEK_COMMIT_DELAY_MS = 700L
@@ -1312,5 +1530,7 @@ class PlayerActivity : Activity() {
         private const val PROGRESS_MAX = 1000
         private const val RESUME_THRESHOLD_MS = 30L * 1000
         private const val PREF_ALIST_TOKEN = "alist_token"
+        private const val PLAYBACK_PREFS_NAME = "video_playback_preferences"
+        private const val KEY_LOOP_MODE = "loop_mode"
     }
 }

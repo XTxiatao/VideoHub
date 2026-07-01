@@ -880,7 +880,7 @@ class MainActivity : Activity() {
 
     private fun sortSubtitlesForSelection(files: List<SubtitleFile>): List<SubtitleFile> =
         files.sortedWith(
-            compareBy<SubtitleFile> { subtitleLanguageRank(it.label) }
+            compareBy<SubtitleFile> { subtitleLanguageRank(it.language.ifBlank { it.label }) }
                 .thenBy { it.label.lowercase() }
         )
 
@@ -933,9 +933,14 @@ class MainActivity : Activity() {
                                 ArrayList(launch.subtitles.map { it.label }),
                             )
                             .putStringArrayListExtra(
+                                PlayerActivity.EXTRA_SUBTITLE_LANGUAGES,
+                                ArrayList(launch.subtitles.map { it.language }),
+                            )
+                            .putStringArrayListExtra(
                                 PlayerActivity.EXTRA_SUBTITLE_EXTENSIONS,
                                 ArrayList(launch.subtitles.map { it.extension }),
                             )
+                            .putExtra(PlayerActivity.EXTRA_SOURCE_LANGUAGE, item.sourceLanguage)
                             .putStringArrayListExtra(
                                 PlayerActivity.EXTRA_QUEUE_TITLES,
                                 ArrayList(playbackQueue.map { it.title }),
@@ -945,8 +950,12 @@ class MainActivity : Activity() {
                                 ArrayList(playbackQueue.map { it.remotePath }),
                             )
                             .putStringArrayListExtra(
+                                PlayerActivity.EXTRA_QUEUE_SOURCE_LANGUAGES,
+                                ArrayList(playbackQueue.map { it.sourceLanguage }),
+                            )
+                            .putStringArrayListExtra(
                                 PlayerActivity.EXTRA_QUEUE_SUBTITLE_RESOURCES,
-                                ArrayList(playbackQueue.map { JSONArray(it.subtitleResources).toString() }),
+                                ArrayList(playbackQueue.map { subtitleResourcesToJson(it.subtitleResources).toString() }),
                             ),
                     )
                 }.onFailure { error ->
@@ -1074,7 +1083,8 @@ class MainActivity : Activity() {
                 .put("series", item.series)
                 .put("episodeSort", item.episodeSort)
                 .put("durationSeconds", item.durationSeconds)
-                .put("subtitleResources", JSONArray(item.subtitleResources)))
+                .put("sourceLanguage", item.sourceLanguage)
+                .put("subtitleResources", subtitleResourcesToJson(item.subtitleResources)))
         }
         temp.writeText(values.toString())
         if (file.exists()) file.delete()
@@ -1092,13 +1102,8 @@ class MainActivity : Activity() {
             series = optString("series"),
             episodeSort = optInt("episodeSort", Int.MAX_VALUE),
             durationSeconds = optLong("durationSeconds", 0L),
-            subtitleResources = optJSONArray("subtitleResources")?.let { values ->
-                buildList {
-                    for (index in 0 until values.length()) {
-                        values.optString(index).takeIf { it.isNotBlank() }?.also(::add)
-                    }
-                }
-            }.orEmpty(),
+            sourceLanguage = optString("sourceLanguage"),
+            subtitleResources = parseSubtitleResources(optJSONArray("subtitleResources")),
         )
 
     private fun startupSnapshotFile(): File = File(cacheDir, "startup_wall_snapshot_v2.json")
@@ -1109,6 +1114,7 @@ class MainActivity : Activity() {
             subscription = value("uploader", "channel_title", "owner", "author"),
             source = value("source_title", "source", "platform"),
             collection = value("collection_title", "series_title", "album_title", "playlist_title"),
+            sourceLanguage = value("source_language", "sourceLanguage", "language", "source_lang"),
             remotePath = value("relative_path", "path", "file_path", "remote_path", "alist_path", "source_path", "video_url"),
             durationSeconds = longValue("duration", "duration_seconds"),
             subtitles = subtitleResources(
@@ -1129,6 +1135,7 @@ class MainActivity : Activity() {
             subscription = value("uploader", "channel_title", "owner", "author"),
             source = value("source_title", "source", "platform"),
             collection = value("collection_title", "series_title", "album_title", "playlist_title"),
+            sourceLanguage = value("source_language", "sourceLanguage", "language", "source_lang"),
             remotePath = value(
                 "relative_path",
                 "path",
@@ -1158,9 +1165,10 @@ class MainActivity : Activity() {
         subscription: String,
         source: String,
         collection: String,
+        sourceLanguage: String,
         remotePath: String,
         durationSeconds: Long,
-        subtitles: List<String>,
+        subtitles: List<SubtitleResource>,
         thumbnail: String?,
     ): VideoItem {
         val pathParts = remotePath.pathParts()
@@ -1182,6 +1190,7 @@ class MainActivity : Activity() {
             series = series,
             episodeSort = episodeSortKey(title),
             durationSeconds = durationSeconds,
+            sourceLanguage = sourceLanguage,
             subtitleResources = subtitles,
         )
     }
@@ -1253,13 +1262,15 @@ class MainActivity : Activity() {
         return firstJsonString(candidatesJson)
     }
 
-    private fun subtitleResources(subtitlesJson: String, candidatesJson: String, assetsJson: String): List<String> =
-        (assetResources(assetsJson, setOf("subtitle", "subtitles", "caption", "captions")) +
-            jsonResources(subtitlesJson) +
-            jsonResources(candidatesJson))
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-            .distinct()
+    private fun subtitleResources(
+        subtitlesJson: String,
+        candidatesJson: String,
+        assetsJson: String,
+    ): List<SubtitleResource> =
+        (assetSubtitleResources(assetsJson, setOf("subtitle", "subtitles", "caption", "captions")) +
+            parseSubtitleResources(subtitlesJson) +
+            parseSubtitleResources(candidatesJson))
+            .distinctBy { it.uri }
 
     private fun firstAssetResource(json: String, allowedKinds: Set<String>): String? {
         return assetResources(json, allowedKinds).firstOrNull()
@@ -1301,6 +1312,80 @@ class MainActivity : Activity() {
             }
         }
     }
+
+    private fun parseSubtitleResources(json: String): List<SubtitleResource> =
+        parseSubtitleResources(runCatching { JSONArray(json) }.getOrNull())
+
+    private fun parseSubtitleResources(values: JSONArray?): List<SubtitleResource> {
+        if (values == null) return emptyList()
+        return buildList {
+            for (index in 0 until values.length()) {
+                when (val value = values.opt(index)) {
+                    is String -> subtitleResourceFromPath(value, index)?.let(::add)
+                    is JSONObject -> subtitleResourceFromObject(value, index)?.let(::add)
+                }
+            }
+        }
+    }
+
+    private fun assetSubtitleResources(json: String, allowedKinds: Set<String>): List<SubtitleResource> {
+        val assets = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (index in 0 until assets.length()) {
+                val item = assets.optJSONObject(index) ?: continue
+                val kind = item.optString("kind").lowercase()
+                if (kind !in allowedKinds) continue
+                subtitleResourceFromObject(item, index)?.let(::add)
+            }
+        }
+    }
+
+    private fun subtitleResourceFromObject(item: JSONObject, index: Int): SubtitleResource? {
+        val uri = item.optString("url").trim()
+            .ifBlank { item.optString("path").trim() }
+            .ifBlank { item.optString("uri").trim() }
+            .ifBlank { item.optString("remotePath").trim() }
+        if (uri.isBlank()) return null
+        val format = item.optString("format").trim()
+            .ifBlank { item.optString("extension").trim() }
+            .ifBlank { uri.fileExtension().ifBlank { "srt" } }
+        val language = item.optString("language").trim()
+            .ifBlank { item.optString("lang").trim() }
+        val label = item.optString("label").trim()
+            .ifBlank { item.optString("name").trim() }
+            .ifBlank { language.ifBlank { uri.displayName().ifBlank { "字幕 ${index + 1}" } } }
+        return SubtitleResource(
+            uri = uri,
+            label = label,
+            language = language.ifBlank { languageFromLabel(label) },
+            format = format,
+        )
+    }
+
+    private fun subtitleResourceFromPath(path: String, index: Int): SubtitleResource? {
+        val uri = path.trim()
+        if (uri.isBlank()) return null
+        val label = uri.displayName().ifBlank { "字幕 ${index + 1}" }
+        return SubtitleResource(
+            uri = uri,
+            label = label,
+            language = languageFromLabel(label),
+            format = uri.fileExtension().ifBlank { "srt" },
+        )
+    }
+
+    private fun subtitleResourcesToJson(resources: List<SubtitleResource>): JSONArray =
+        JSONArray().apply {
+            resources.forEach { resource ->
+                put(
+                    JSONObject()
+                        .put("url", resource.uri)
+                        .put("label", resource.label)
+                        .put("language", resource.language)
+                        .put("format", resource.format),
+                )
+            }
+        }
 
     private fun firstJsonString(json: String): String? =
         jsonResources(json).firstOrNull()
@@ -1364,39 +1449,49 @@ class MainActivity : Activity() {
         posterTargets.clear()
     }
 
-    private fun cachedSubtitles(resources: List<String>): List<SubtitleFile> {
+    private fun cachedSubtitles(resources: List<SubtitleResource>): List<SubtitleFile> {
         if (resources.isEmpty()) return emptyList()
         val client = AListClient(AListConfig(), prefs)
         return resources.mapNotNull { resource ->
             runCatching {
-                val extension = resource.fileExtension().ifBlank { "srt" }
-                val target = cacheFile("subtitles", resource, extension)
+                val extension = resource.format.ifBlank { resource.uri.fileExtension() }.ifBlank { "srt" }
+                val target = cacheFile("subtitles", resource.uri, extension)
                 if (!target.isFile || target.length() <= 0L) {
-                    val resolvedUrl = if (resource.startsWith("http://") || resource.startsWith("https://")) {
-                        resource
+                    val resolvedUrl = if (resource.uri.startsWith("http://") || resource.uri.startsWith("https://")) {
+                        resource.uri
                     } else {
-                        client.resolveResourceUrl(resource)
+                        client.resolveResourceUrl(resource.uri)
                     }
                     if (resolvedUrl.isBlank()) return@runCatching null
                     downloadUrlToFile(resolvedUrl, target)
                 }
-                SubtitleFile(resource.displayName(), Uri.fromFile(target).toString(), extension)
+                SubtitleFile(
+                    label = resource.label.ifBlank { resource.uri.displayName() },
+                    uri = Uri.fromFile(target).toString(),
+                    extension = extension,
+                    language = resource.language.ifBlank { languageFromLabel(resource.label) },
+                )
             }.getOrNull()
         }
     }
 
-    private fun cachedSubtitleFiles(resources: List<String>): List<SubtitleFile> =
+    private fun cachedSubtitleFiles(resources: List<SubtitleResource>): List<SubtitleFile> =
         resources.mapNotNull { resource ->
-            val extension = resource.fileExtension().ifBlank { "srt" }
-            val target = cacheFile("subtitles", resource, extension)
+            val extension = resource.format.ifBlank { resource.uri.fileExtension() }.ifBlank { "srt" }
+            val target = cacheFile("subtitles", resource.uri, extension)
             if (target.isFile && target.length() > 0L) {
-                SubtitleFile(resource.displayName(), Uri.fromFile(target).toString(), extension)
+                SubtitleFile(
+                    label = resource.label.ifBlank { resource.uri.displayName() },
+                    uri = Uri.fromFile(target).toString(),
+                    extension = extension,
+                    language = resource.language.ifBlank { languageFromLabel(resource.label) },
+                )
             } else {
                 null
             }
         }
 
-    private fun cacheSubtitlesInBackground(resources: List<String>) {
+    private fun cacheSubtitlesInBackground(resources: List<SubtitleResource>) {
         if (resources.isEmpty()) return
         resourceExecutor.execute {
             runCatching { cachedSubtitles(resources) }
@@ -1441,6 +1536,18 @@ class MainActivity : Activity() {
 
     private fun String.displayName(): String =
         substringBefore('?').substringBefore('#').substringAfterLast('/').ifBlank { "字幕" }
+
+    private fun languageFromLabel(label: String): String {
+        val normalized = label.lowercase()
+        return when {
+            Regex("""(^|[._\-\s\[\]()])en(g|glish)?([._\-\s\[\]()]|$)""").containsMatchIn(normalized) ||
+                "english" in normalized -> "en"
+            listOf("zh-hans", "chs", "简体").any { it in normalized } -> "zh-hans"
+            listOf("zh-hant", "cht", "繁体").any { it in normalized } -> "zh-hant"
+            listOf("zh", "chi", "chinese", "中字", "中文").any { it in normalized } -> "zh"
+            else -> ""
+        }
+    }
 
     private fun progressFor(item: VideoItem): PlaybackProgress {
         val key = progressKey(item.remotePath)
@@ -1580,7 +1687,8 @@ class MainActivity : Activity() {
         val series: String,
         val episodeSort: Int,
         val durationSeconds: Long,
-        val subtitleResources: List<String>,
+        val sourceLanguage: String,
+        val subtitleResources: List<SubtitleResource>,
     )
 
     private data class PlaybackProgress(
@@ -1594,6 +1702,14 @@ class MainActivity : Activity() {
         val label: String,
         val uri: String,
         val extension: String,
+        val language: String,
+    )
+
+    private data class SubtitleResource(
+        val uri: String,
+        val label: String,
+        val language: String,
+        val format: String,
     )
 
     private data class PlaybackLaunch(
@@ -1800,6 +1916,10 @@ class MainActivity : Activity() {
             "video_url",
             "duration",
             "duration_seconds",
+            "source_language",
+            "sourceLanguage",
+            "language",
+            "source_lang",
             "subtitles_json",
             "subtitle_paths_json",
             "subtitle_candidates_json",
