@@ -51,6 +51,7 @@ class PlayerActivity : Activity() {
     private var playbackQueue: List<QueueItem> = emptyList()
     private var playbackIndex: Int = -1
     private var currentSourceLanguage: String = ""
+    private var currentHasSubtitleResources: Boolean = false
     private var playbackLoopMode: PlaybackLoopMode = PlaybackLoopMode.SEQUENTIAL
     private var pendingMediaSwitch: Boolean = false
     private var subtitleButton: ImageButton? = null
@@ -85,6 +86,7 @@ class PlayerActivity : Activity() {
         val url = intent.getStringExtra(EXTRA_URL).orEmpty()
         remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
         currentSourceLanguage = intent.getStringExtra(EXTRA_SOURCE_LANGUAGE).orEmpty()
+        currentHasSubtitleResources = intent.getBooleanExtra(EXTRA_HAS_SUBTITLE_RESOURCES, false)
         playbackLoopMode = PlaybackLoopMode.fromStorageValue(
             getSharedPreferences(PLAYBACK_PREFS_NAME, MODE_PRIVATE)
                 .getString(KEY_LOOP_MODE, PlaybackLoopMode.SEQUENTIAL.storageValue),
@@ -183,6 +185,7 @@ class PlayerActivity : Activity() {
                 title = currentTitle,
                 path = remotePath,
                 sourceLanguage = currentSourceLanguage,
+                hasSubtitleResources = currentHasSubtitleResources,
                 url = url,
                 subtitles = subtitleOptions,
                 startPositionMs = startPositionMs,
@@ -235,14 +238,12 @@ class PlayerActivity : Activity() {
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                showControls(focusTarget = progressBar)
-                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_LEFT, immediate = true)
+                showControls(autoHide = false, focusTarget = progressBar)
                 true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                showControls(focusTarget = progressBar)
-                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_RIGHT, immediate = true)
+                showControls(autoHide = false, focusTarget = progressBar)
                 true
             }
             KeyEvent.KEYCODE_DPAD_CENTER,
@@ -447,7 +448,7 @@ class PlayerActivity : Activity() {
                     icon = androidx.media3.ui.R.drawable.exo_ic_subtitle_on,
                     description = "字幕关闭",
                 ).apply {
-                    visibility = if (subtitleOptions.isEmpty()) View.GONE else View.VISIBLE
+                    visibility = View.VISIBLE
                     setOnClickListener {
                         toggleSubtitles()
                         showControls()
@@ -796,6 +797,7 @@ class PlayerActivity : Activity() {
                         title = item.title,
                         path = item.remotePath,
                         sourceLanguage = item.sourceLanguage,
+                        hasSubtitleResources = item.subtitleResources.isNotEmpty(),
                         url = launch.playbackUrl,
                         subtitles = launch.subtitles.toSubtitleOptions(),
                         startPositionMs = startPositionMs,
@@ -818,6 +820,7 @@ class PlayerActivity : Activity() {
         title: String,
         path: String,
         sourceLanguage: String,
+        hasSubtitleResources: Boolean,
         url: String,
         subtitles: List<SubtitleOption>,
         startPositionMs: Long,
@@ -825,6 +828,7 @@ class PlayerActivity : Activity() {
         currentTitle = title
         remotePath = path
         currentSourceLanguage = sourceLanguage
+        currentHasSubtitleResources = hasSubtitleResources || subtitles.isNotEmpty()
         subtitleOptions = subtitles
         selectedSubtitleIndex = 0
         clearPendingSeek()
@@ -933,14 +937,23 @@ class PlayerActivity : Activity() {
     private fun updateSubtitleButton() {
         subtitleButton?.apply {
             val enabled = selectedSubtitleIndex != 0
-            visibility = if (subtitleOptions.isEmpty()) View.GONE else View.VISIBLE
+            visibility = View.VISIBLE
+            isEnabled = subtitleOptions.isNotEmpty() || currentHasSubtitleResources
             setImageResource(androidx.media3.ui.R.drawable.exo_ic_subtitle_on)
             setColorFilter(
                 if (enabled) Color.WHITE else Color.rgb(145, 145, 145),
                 PorterDuff.Mode.SRC_IN,
             )
-            alpha = if (enabled) 1f else 0.62f
-            contentDescription = if (enabled) "字幕开启" else "字幕关闭"
+            alpha = when {
+                enabled -> 1f
+                subtitleOptions.isNotEmpty() || currentHasSubtitleResources -> 0.62f
+                else -> 0.36f
+            }
+            contentDescription = when {
+                enabled -> "字幕开启"
+                subtitleOptions.isNotEmpty() || currentHasSubtitleResources -> "字幕关闭"
+                else -> "没有可用字幕"
+            }
         }
     }
 
@@ -1516,6 +1529,7 @@ class PlayerActivity : Activity() {
         const val EXTRA_REMOTE_PATH = "com.focuslock.videohub.extra.REMOTE_PATH"
         const val EXTRA_START_POSITION_MS = "com.focuslock.videohub.extra.START_POSITION_MS"
         const val EXTRA_SOURCE_LANGUAGE = "com.focuslock.videohub.extra.SOURCE_LANGUAGE"
+        const val EXTRA_HAS_SUBTITLE_RESOURCES = "com.focuslock.videohub.extra.HAS_SUBTITLE_RESOURCES"
         const val EXTRA_SUBTITLE_URIS = "com.focuslock.videohub.extra.SUBTITLE_URIS"
         const val EXTRA_SUBTITLE_LABELS = "com.focuslock.videohub.extra.SUBTITLE_LABELS"
         const val EXTRA_SUBTITLE_LANGUAGES = "com.focuslock.videohub.extra.SUBTITLE_LANGUAGES"

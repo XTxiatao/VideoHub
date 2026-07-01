@@ -382,17 +382,19 @@ class MainActivity : Activity() {
         updateTabs()
         when (selectedTab) {
             ContentTab.RECENT -> renderRecentGrid()
-            ContentTab.SERIES -> renderSeriesGrid(library.series)
+            ContentTab.SERIES -> renderSeriesGrid(archiveSeries(), SOURCE_ARCHIVE_115_LABEL)
             ContentTab.SUBSCRIPTIONS -> {
-                val subscription = selectedSubscription
-                if (subscription == null) {
-                    renderSubscriptionsGrid()
-                } else {
-                    renderSeriesGrid(subscription.series, subscription.title)
-                }
+                selectedSubscription = null
+                renderSeriesGrid(youtubeSeries(), SOURCE_YOUTUBE_LABEL)
             }
         }
     }
+
+    private fun archiveSeries(): List<SeriesSummary> =
+        library.series.filter { it.sourceKind == SOURCE_ARCHIVE_115 }
+
+    private fun youtubeSeries(): List<SeriesSummary> =
+        library.series.filter { it.sourceKind == SOURCE_YOUTUBE }
 
     private fun renderRecentGrid() {
         messagePanel.visibility = View.GONE
@@ -422,7 +424,7 @@ class MainActivity : Activity() {
         focusedItem = null
         status.text = title?.let { "$it · ${values.size} 个集合" } ?: libraryStatus()
         if (values.isEmpty()) {
-            renderMessage("没有可显示的内容", "当前缓存中没有可显示的视频。")
+            renderMessage("没有可显示的内容", "${title ?: "当前分组"} 没有可显示的视频。")
             posterGrid.post { focusSelectedTab() }
             return
         }
@@ -984,10 +986,9 @@ class MainActivity : Activity() {
         playbackExecutor.execute {
             val result = runCatching {
                 val playbackUrl = AListClient(AListConfig(), prefs).playbackUrlFor(item.remotePath)
-                cacheSubtitlesInBackground(item.subtitleResources)
                 PlaybackLaunch(
                     playbackUrl = playbackUrl,
-                    subtitles = sortSubtitlesForSelection(cachedSubtitleFiles(item.subtitleResources)),
+                    subtitles = sortSubtitlesForSelection(cachedSubtitles(item.subtitleResources)),
                 )
             }
             mainHandler.post {
@@ -1021,6 +1022,7 @@ class MainActivity : Activity() {
                                 ArrayList(launch.subtitles.map { it.extension }),
                             )
                             .putExtra(PlayerActivity.EXTRA_SOURCE_LANGUAGE, item.sourceLanguage)
+                            .putExtra(PlayerActivity.EXTRA_HAS_SUBTITLE_RESOURCES, item.subtitleResources.isNotEmpty())
                             .putStringArrayListExtra(
                                 PlayerActivity.EXTRA_QUEUE_TITLES,
                                 ArrayList(playbackQueue.map { it.title }),
@@ -1093,15 +1095,16 @@ class MainActivity : Activity() {
         }
             .filter { it.remotePath.isNotBlank() }
             .distinctBy { it.remotePath }
-            .sortedWith(serverQueueComparator())
+            .sortedWith(serverQueueComparator(item))
         return if (queue.size > 1 && queue.any { it.remotePath == item.remotePath }) queue else emptyList()
     }
 
-    private fun serverQueueComparator(): Comparator<VideoItem> =
-        compareBy<VideoItem> { it.episodeSort }
-            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
-            .thenByDescending { it.updatedSortKey() }
-            .thenBy { it.id.ifBlank { it.remotePath } }
+    private fun serverQueueComparator(seed: VideoItem): Comparator<VideoItem> =
+        when {
+            seed.isArchiveVideo() -> archiveCollectionItemsComparator()
+            seed.isYouTubeSubscriptionVideo() -> youtubeCollectionItemsComparator()
+            else -> collectionItemsComparator()
+        }
 
     private fun readVideoItems(dbFile: File, limit: Int? = null): List<VideoItem> {
         val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
@@ -1402,7 +1405,7 @@ class MainActivity : Activity() {
         items.filter { it.isArchiveVideo() }
             .groupBy { it.archiveCollectionKey() }
             .map { (key, values) ->
-                val orderedItems = values.sortedWith(collectionItemsComparator())
+                val orderedItems = values.sortedWith(archiveCollectionItemsComparator())
                 val newest = orderedItems.maxByOrNull { it.updatedSortKey() } ?: orderedItems.first()
                 SeriesSummary(
                     key = "${SOURCE_ARCHIVE_115}:$key",
@@ -1422,7 +1425,7 @@ class MainActivity : Activity() {
         items.filter { it.isYouTubeSubscriptionVideo() }
             .groupBy { it.youtubeCollectionKey() }
             .map { (key, values) ->
-                val orderedItems = values.sortedWith(collectionItemsComparator())
+                val orderedItems = values.sortedWith(youtubeCollectionItemsComparator())
                 val newest = orderedItems.maxByOrNull { it.updatedSortKey() } ?: orderedItems.first()
                 SeriesSummary(
                     key = "${SOURCE_YOUTUBE}:$key",
@@ -1500,6 +1503,16 @@ class MainActivity : Activity() {
             .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
             .thenBy { it.id.ifBlank { it.remotePath } }
 
+    private fun archiveCollectionItemsComparator(): Comparator<VideoItem> =
+        compareBy<VideoItem, String>(String.CASE_INSENSITIVE_ORDER) { it.title.trim() }
+            .thenBy { it.episodeSort }
+            .thenBy { it.id.ifBlank { it.remotePath } }
+
+    private fun youtubeCollectionItemsComparator(): Comparator<VideoItem> =
+        compareByDescending<VideoItem> { it.publishedSortKey() }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title.trim() }
+            .thenBy { it.id.ifBlank { it.remotePath } }
+
     private fun VideoItem.isArchiveVideo(): Boolean {
         if (sourceKind.trim() == VIDEO_SCOPE_KIND_ARCHIVE_115 || sourceKind.trim() == "other_video") return true
         if (isOneOneFiveSourceUrl(sourceUrl)) return true
@@ -1564,6 +1577,13 @@ class MainActivity : Activity() {
             .map { timestampSortKey(it) }
             .firstOrNull { it > 0L }
             ?: uploadDate.filter { it.isDigit() }.takeIf { it.length >= 8 }?.take(8)?.toLongOrNull()
+            ?: 0L
+
+    private fun VideoItem.publishedSortKey(): Long =
+        listOf(uploadDate, updatedAt, downloadedAt)
+            .asSequence()
+            .map { timestampSortKey(it) }
+            .firstOrNull { it > 0L }
             ?: 0L
 
     private fun isOneOneFiveSourceUrl(sourceUrl: String): Boolean {
