@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -21,6 +22,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.setPadding
@@ -48,14 +50,20 @@ class MainActivity : Activity() {
     private lateinit var posterGrid: RecyclerView
     private lateinit var messagePanel: LinearLayout
     private lateinit var status: TextView
-    private lateinit var sectionTitle: TextView
+    private lateinit var tabsRow: LinearLayout
     private lateinit var seriesAdapter: SeriesAdapter
     private lateinit var episodeAdapter: EpisodeAdapter
-    private var library: VideoLibrary = VideoLibrary(emptyList(), emptyList())
+    private lateinit var subscriptionAdapter: SubscriptionAdapter
+    private var library: VideoLibrary = VideoLibrary(emptyList(), emptyList(), emptyList())
+    private var selectedTab: ContentTab = ContentTab.RECENT
+    private var selectedSubscription: SubscriptionSummary? = null
     private var currentSeries: SeriesSummary? = null
     private var focusedItem: VideoItem? = null
     private var focusedSeriesKey: String? = null
+    private var focusedSubscriptionKey: String? = null
     private var seriesScrollPosition: Int = 0
+    private var subscriptionScrollPosition: Int = 0
+    private var pendingPlaybackPath: String? = null
     private var lastRefreshMs: Long = 0L
     private var appStartMs: Long = 0L
     private val posterTargets = Collections.newSetFromMap(WeakHashMap<ImageView, Boolean>())
@@ -91,7 +99,12 @@ class MainActivity : Activity() {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (currentSeries != null) {
                 currentSeries = null
-                renderSeriesGrid()
+                renderCurrentTab()
+                return true
+            }
+            if (selectedTab == ContentTab.SUBSCRIPTIONS && selectedSubscription != null) {
+                selectedSubscription = null
+                renderSubscriptionsGrid()
                 return true
             }
             moveTaskToBack(false)
@@ -126,13 +139,19 @@ class MainActivity : Activity() {
         }
         root.addView(header)
 
-        sectionTitle = TextView(this).apply {
-            text = "剧集"
-            setTextColor(getColor(R.color.text_primary))
-            textSize = 32f
-            typeface = Typeface.DEFAULT_BOLD
+        tabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(sectionTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(tabsRow, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        ContentTab.values().forEach { tab ->
+            tabsRow.addView(tabView(tab), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(46),
+            ).apply {
+                rightMargin = dp(14)
+            })
+        }
 
         status = TextView(this).apply {
             text = "正在连接 AList..."
@@ -144,9 +163,10 @@ class MainActivity : Activity() {
 
         seriesAdapter = SeriesAdapter()
         episodeAdapter = EpisodeAdapter()
+        subscriptionAdapter = SubscriptionAdapter()
         posterGrid = RecyclerView(this).apply {
             clipToPadding = false
-            setPadding(0, dp(18), 0, dp(8))
+            setPadding(dp(18), dp(18), dp(18), dp(8))
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             isFocusable = false
             itemAnimator = null
@@ -154,12 +174,17 @@ class MainActivity : Activity() {
             layoutManager = GridLayoutManager(context, POSTER_GRID_COLUMNS)
             recycledViewPool.setMaxRecycledViews(0, 18)
             recycledViewPool.setMaxRecycledViews(1, 18)
+            recycledViewPool.setMaxRecycledViews(2, 18)
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-                    if (currentSeries == null) {
+                    if (currentSeries == null && selectedTab == ContentTab.SERIES) {
                         seriesScrollPosition =
                             (recyclerView.layoutManager as? GridLayoutManager)?.findFirstVisibleItemPosition()
                                 ?: seriesScrollPosition
+                    } else if (currentSeries == null && selectedTab == ContentTab.SUBSCRIPTIONS && selectedSubscription == null) {
+                        subscriptionScrollPosition =
+                            (recyclerView.layoutManager as? GridLayoutManager)?.findFirstVisibleItemPosition()
+                                ?: subscriptionScrollPosition
                     }
                 }
             })
@@ -188,7 +213,44 @@ class MainActivity : Activity() {
             0,
             1f
         ))
+        updateTabs()
+        root.post { focusSelectedTab() }
         return root
+    }
+
+    private fun tabView(tab: ContentTab): TextView =
+        TextView(this).apply {
+            text = tab.title
+            gravity = Gravity.CENTER
+            isFocusable = true
+            isClickable = true
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(18), 0, dp(18), 0)
+            setOnClickListener {
+                selectedTab = tab
+                currentSeries = null
+                selectedSubscription = null
+                renderCurrentTab()
+            }
+            setOnFocusChangeListener { _, _ -> updateTabs() }
+        }
+
+    private fun updateTabs() {
+        if (!::tabsRow.isInitialized) return
+        for (index in 0 until tabsRow.childCount) {
+            val tab = ContentTab.values().getOrNull(index) ?: continue
+            val view = tabsRow.getChildAt(index) as? TextView ?: continue
+            val active = tab == selectedTab
+            val focused = view.hasFocus()
+            view.setTextColor(getColor(if (active || focused) R.color.text_primary else R.color.text_secondary))
+            view.background = tabBackground(active || focused)
+        }
+    }
+
+    private fun focusSelectedTab() {
+        if (!::tabsRow.isInitialized) return
+        tabsRow.getChildAt(selectedTab.ordinal)?.requestFocus()
     }
 
     private fun loadVideoWall() {
@@ -217,11 +279,11 @@ class MainActivity : Activity() {
                         cached.onSuccess { loadedLibrary ->
                             library = loadedLibrary
                             currentSeries = null
-                            renderSeriesGrid()
+                            renderCurrentTab()
                             status.text = if (loadedLibrary.items.isEmpty()) {
                                 "没有视频资源"
                             } else {
-                                "${loadedLibrary.series.size} 个剧集 · ${loadedLibrary.items.size} 个视频" +
+                                libraryStatus() +
                                     " · 启动 ${(System.currentTimeMillis() - appStartMs) / 1000.0}s" +
                                     if (cacheFresh) "" else "（后台刷新中...）"
                             }
@@ -236,8 +298,11 @@ class MainActivity : Activity() {
                             currentSeries = currentSeries?.let { selected ->
                                 loadedLibrary.series.firstOrNull { it.key == selected.key }
                             }
+                            selectedSubscription = selectedSubscription?.let { selected ->
+                                loadedLibrary.subscriptions.firstOrNull { it.key == selected.key }
+                            }
                             renderCurrentView()
-                            status.text = "${loadedLibrary.series.size} 个剧集 · ${loadedLibrary.items.size} 个视频"
+                            status.text = libraryStatus()
                             Log.i(TAG, "Full cached wall ready: ${System.currentTimeMillis() - appStartMs}ms")
                         }.onFailure { error ->
                             Log.w(TAG, "Full cached wall load failed, keeping startup wall", error)
@@ -271,11 +336,12 @@ class MainActivity : Activity() {
             result.onSuccess { loadedLibrary ->
                 library = loadedLibrary
                 currentSeries = null
-                renderSeriesGrid()
+                selectedSubscription = null
+                renderCurrentTab()
                 status.text = if (loadedLibrary.items.isEmpty()) {
                     "没有视频资源"
                 } else {
-                    "${loadedLibrary.series.size} 个剧集 · ${loadedLibrary.items.size} 个视频" +
+                    libraryStatus() +
                         " · 启动 ${(System.currentTimeMillis() - appStartMs) / 1000.0}s"
                 }
                 Log.i(TAG, "Startup to fresh wall: ${System.currentTimeMillis() - appStartMs}ms")
@@ -290,7 +356,7 @@ class MainActivity : Activity() {
                     renderMessage("无法加载视频墙", error.message.orEmpty())
                 } else {
                     Log.w(TAG, "Background refresh failed, keeping cached wall", error)
-                    status.text = "${library.series.size} 个剧集 · ${library.items.size} 个视频（刷新失败，使用缓存）"
+                    status.text = "${libraryStatus()}（刷新失败，使用缓存）"
                 }
             }
         }
@@ -302,34 +368,96 @@ class MainActivity : Activity() {
         }
         if (selected == null) {
             currentSeries = null
-            renderSeriesGrid()
+            renderCurrentTab()
         } else {
             currentSeries = selected
             renderEpisodeGrid(selected)
         }
     }
 
-    private fun renderSeriesGrid() {
+    private fun renderCurrentTab() {
+        updateTabs()
+        when (selectedTab) {
+            ContentTab.RECENT -> renderRecentGrid()
+            ContentTab.SERIES -> renderSeriesGrid(library.series)
+            ContentTab.SUBSCRIPTIONS -> {
+                val subscription = selectedSubscription
+                if (subscription == null) {
+                    renderSubscriptionsGrid()
+                } else {
+                    renderSeriesGrid(subscription.series, subscription.title)
+                }
+            }
+        }
+    }
+
+    private fun renderRecentGrid() {
         messagePanel.visibility = View.GONE
         posterGrid.visibility = View.VISIBLE
         focusedItem = null
-        sectionTitle.text = "剧集"
-        status.text = "${library.series.size} 个剧集 · ${library.items.size} 个视频"
-        if (library.series.isEmpty()) {
-            renderMessage("没有视频资源", "当前缓存中没有可显示的视频。")
+        val recent = recentPlaybackItems()
+        status.text = if (recent.isEmpty()) libraryStatus() else "${recent.size} 个最近播放 · ${libraryStatus()}"
+        if (recent.isEmpty()) {
+            renderMessage("暂无最近播放", "看过的视频会显示在这里。")
+            posterGrid.post { focusSelectedTab() }
             return
         }
+        if (posterGrid.adapter !== episodeAdapter) {
+            posterGrid.adapter = episodeAdapter
+        }
+        (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = EPISODE_GRID_COLUMNS
+        episodeAdapter.submit(recent)
+        posterGrid.post {
+            (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(0, 0)
+            posterGrid.post { focusChildAt(0) }
+        }
+    }
 
+    private fun renderSeriesGrid(values: List<SeriesSummary>, title: String? = null) {
+        messagePanel.visibility = View.GONE
+        posterGrid.visibility = View.VISIBLE
+        focusedItem = null
+        status.text = title?.let { "$it · ${values.size} 个剧集" } ?: libraryStatus()
+        if (values.isEmpty()) {
+            renderMessage("没有可显示的内容", "当前缓存中没有可显示的视频。")
+            posterGrid.post { focusSelectedTab() }
+            return
+        }
         if (posterGrid.adapter !== seriesAdapter) {
             posterGrid.adapter = seriesAdapter
         }
         (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = POSTER_GRID_COLUMNS
-        seriesAdapter.submit(library.series)
+        seriesAdapter.submit(values)
         posterGrid.post {
             val targetIndex = focusedSeriesKey
-                ?.let { key -> library.series.indexOfFirst { it.key == key } }
+                ?.let { key -> values.indexOfFirst { it.key == key } }
                 ?.takeIf { it >= 0 }
-                ?: seriesScrollPosition.coerceIn(0, (library.series.size - 1).coerceAtLeast(0))
+                ?: seriesScrollPosition.coerceIn(0, (values.size - 1).coerceAtLeast(0))
+            (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(targetIndex, 0)
+            posterGrid.post { focusChildAt(targetIndex) }
+        }
+    }
+
+    private fun renderSubscriptionsGrid() {
+        messagePanel.visibility = View.GONE
+        posterGrid.visibility = View.VISIBLE
+        focusedItem = null
+        status.text = "${library.subscriptions.size} 个订阅 · ${libraryStatus()}"
+        if (library.subscriptions.isEmpty()) {
+            renderMessage("没有订阅", "当前缓存中没有可显示的订阅分组。")
+            posterGrid.post { focusSelectedTab() }
+            return
+        }
+        if (posterGrid.adapter !== subscriptionAdapter) {
+            posterGrid.adapter = subscriptionAdapter
+        }
+        (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = POSTER_GRID_COLUMNS
+        subscriptionAdapter.submit(library.subscriptions)
+        posterGrid.post {
+            val targetIndex = focusedSubscriptionKey
+                ?.let { key -> library.subscriptions.indexOfFirst { it.key == key } }
+                ?.takeIf { it >= 0 }
+                ?: subscriptionScrollPosition.coerceIn(0, (library.subscriptions.size - 1).coerceAtLeast(0))
             (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(targetIndex, 0)
             posterGrid.post { focusChildAt(targetIndex) }
         }
@@ -340,8 +468,9 @@ class MainActivity : Activity() {
         if (snapshotItems.isEmpty()) return false
         library = buildVideoLibrary(snapshotItems)
         currentSeries = null
-        renderSeriesGrid()
-        status.text = "${library.series.size} 个缓存剧集 · 快速首屏（后台补全中...）"
+        selectedSubscription = null
+        renderCurrentTab()
+        status.text = "${libraryStatus()} · 快速首屏（后台补全中...）"
         Log.i(TAG, "Startup to cached snapshot: ${System.currentTimeMillis() - appStartMs}ms")
         return true
     }
@@ -367,7 +496,6 @@ class MainActivity : Activity() {
     }
 
     private fun renderLoadingMessage(title: String, body: String) {
-        sectionTitle.text = "剧集"
         status.text = title
         renderMessage(title, body)
     }
@@ -376,7 +504,6 @@ class MainActivity : Activity() {
         messagePanel.visibility = View.GONE
         posterGrid.visibility = View.VISIBLE
         focusedItem = null
-        sectionTitle.text = series.title
         status.text = "${series.items.size} 个视频 · 返回键回到剧集"
 
         if (posterGrid.adapter !== episodeAdapter) {
@@ -400,88 +527,89 @@ class MainActivity : Activity() {
     }
 
     private fun seriesCardView(): SeriesCardView =
-        SeriesCardView(
-            root = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                isFocusable = true
-                isClickable = true
-                background = panelBackground(false)
-                setPadding(dp(10))
-                layoutParams = RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(260),
-                ).apply {
-                    setMargins(0, 0, dp(18), dp(20))
-                }
-            },
-            poster = ImageView(this).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                setBackgroundColor(Color.rgb(38, 43, 45))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(156)
-                )
-            },
-            title = TextView(this).apply {
-                setTextColor(getColor(R.color.text_primary))
-                textSize = 18f
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 2
-                setPadding(0, dp(11), 0, 0)
-            },
-            meta = TextView(this).apply {
-                setTextColor(getColor(R.color.text_secondary))
-                textSize = 13f
-                maxLines = 1
-                setPadding(0, dp(6), 0, 0)
-            },
-        ).also { view ->
-            view.root.addView(view.poster)
-            view.root.addView(view.title)
-            view.root.addView(view.meta)
+        landscapeCardView().let { view ->
+            SeriesCardView(view.root, view.poster, view.title, view.meta)
         }
 
     private fun episodeCardView(): EpisodeCardView =
-        EpisodeCardView(
-            root = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                isFocusable = true
-                isClickable = true
-                background = panelBackground(false)
-                setPadding(dp(10))
-                layoutParams = RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(238),
-                ).apply {
-                    setMargins(0, 0, dp(18), dp(20))
-                }
-            },
-            poster = ImageView(this).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                setBackgroundColor(Color.rgb(38, 43, 45))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(136)
-                )
-            },
-            title = TextView(this).apply {
-                setTextColor(getColor(R.color.text_primary))
-                textSize = 17f
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 2
-                setPadding(0, dp(11), 0, 0)
-            },
-            meta = TextView(this).apply {
-                setTextColor(getColor(R.color.text_secondary))
-                textSize = 13f
-                maxLines = 1
-                setPadding(0, dp(6), 0, 0)
-            },
-        ).also { view ->
-            view.root.addView(view.poster)
-            view.root.addView(view.title)
-            view.root.addView(view.meta)
+        landscapeCardView(showProgress = true).let { view ->
+            EpisodeCardView(view.root, view.poster, view.title, view.meta, view.progress)
         }
+
+    private fun subscriptionCardView(): SubscriptionCardView =
+        landscapeCardView().let { view ->
+            SubscriptionCardView(view.root, view.poster, view.title, view.meta)
+        }
+
+    private fun landscapeCardView(showProgress: Boolean = false): LandscapeCardView {
+        val root = object : FrameLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val width = MeasureSpec.getSize(widthMeasureSpec)
+                val height = (width * 9f / 16f).toInt()
+                super.onMeasure(
+                    widthMeasureSpec,
+                    MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY),
+                )
+            }
+        }.apply {
+            isFocusable = true
+            isClickable = true
+            background = panelBackground(false)
+            foreground = cardForeground(false)
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = RecyclerView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                setMargins(dp(7), dp(7), dp(7), dp(16))
+            }
+        }
+        val poster = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(Color.rgb(38, 43, 45))
+        }
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.BOTTOM
+            setPadding(dp(13), dp(34), dp(13), dp(12))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.TRANSPARENT, Color.argb(218, 0, 0, 0)),
+            )
+        }
+        val title = TextView(this).apply {
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+        }
+        val meta = TextView(this).apply {
+            setTextColor(getColor(R.color.text_secondary))
+            textSize = 12f
+            maxLines = 1
+            setPadding(0, dp(4), 0, 0)
+        }
+        val progress = ProgressBar(this).apply {
+            isIndeterminate = true
+            visibility = View.GONE
+        }
+        root.addView(poster, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+        root.addView(overlay, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            Gravity.BOTTOM,
+        ))
+        overlay.addView(title)
+        overlay.addView(meta)
+        if (showProgress) {
+            root.addView(progress, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER))
+        }
+        return LandscapeCardView(root, poster, title, meta, progress)
+    }
 
     private inner class SeriesAdapter : RecyclerView.Adapter<SeriesViewHolder>() {
         private val values = mutableListOf<SeriesSummary>()
@@ -518,13 +646,13 @@ class MainActivity : Activity() {
     private inner class SeriesViewHolder(private val card: SeriesCardView) : RecyclerView.ViewHolder(card.root) {
         fun bind(series: SeriesSummary) {
             card.poster.setImageDrawable(null)
-            loadPoster(series.posterUrl, card.poster, dp(248), dp(156))
+            loadPoster(series.posterUrl, card.poster, dp(300), dp(169))
             card.title.text = series.title
             card.meta.text = "${series.items.size} 个视频 · ${series.group}"
             card.root.setOnFocusChangeListener { view, hasFocus ->
-                view.background = panelBackground(hasFocus)
-                view.scaleX = if (hasFocus) 1.035f else 1f
-                view.scaleY = if (hasFocus) 1.035f else 1f
+                (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
+                view.scaleX = if (hasFocus) 1.025f else 1f
+                view.scaleY = if (hasFocus) 1.025f else 1f
                 if (hasFocus) {
                     focusedSeriesKey = series.key
                     status.text = "${series.items.size} 个视频 · OK 打开"
@@ -545,7 +673,73 @@ class MainActivity : Activity() {
             card.root.setOnClickListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
-            card.root.background = panelBackground(false)
+            card.root.foreground = cardForeground(false)
+        }
+    }
+
+    private inner class SubscriptionAdapter : RecyclerView.Adapter<SubscriptionViewHolder>() {
+        private val values = mutableListOf<SubscriptionSummary>()
+
+        init {
+            setHasStableIds(true)
+        }
+
+        fun submit(items: List<SubscriptionSummary>) {
+            values.clear()
+            values.addAll(items)
+            notifyDataSetChanged()
+        }
+
+        override fun getItemCount(): Int = values.size
+
+        override fun getItemViewType(position: Int): Int = VIEW_TYPE_SUBSCRIPTION
+
+        override fun getItemId(position: Int): Long = values[position].key.stableId()
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SubscriptionViewHolder =
+            SubscriptionViewHolder(subscriptionCardView())
+
+        override fun onBindViewHolder(holder: SubscriptionViewHolder, position: Int) {
+            holder.bind(values[position])
+        }
+
+        override fun onViewRecycled(holder: SubscriptionViewHolder) {
+            holder.clear()
+        }
+    }
+
+    private inner class SubscriptionViewHolder(private val card: SubscriptionCardView) :
+        RecyclerView.ViewHolder(card.root) {
+        fun bind(subscription: SubscriptionSummary) {
+            card.poster.setImageDrawable(null)
+            loadPoster(subscription.posterUrl, card.poster, dp(300), dp(169))
+            card.title.text = subscription.title
+            card.meta.text = "${subscription.series.size} 个剧集 · ${subscription.videoCount} 个视频"
+            card.root.setOnFocusChangeListener { view, hasFocus ->
+                (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
+                view.scaleX = if (hasFocus) 1.025f else 1f
+                view.scaleY = if (hasFocus) 1.025f else 1f
+                if (hasFocus) {
+                    focusedSubscriptionKey = subscription.key
+                    status.text = "${subscription.series.size} 个剧集 · OK 打开"
+                }
+            }
+            card.root.setOnClickListener {
+                focusedSubscriptionKey = subscription.key
+                subscriptionScrollPosition = bindingAdapterPosition.takeIf { it != RecyclerView.NO_POSITION }
+                    ?: subscriptionScrollPosition
+                selectedSubscription = subscription
+                renderSeriesGrid(subscription.series, subscription.title)
+            }
+        }
+
+        fun clear() {
+            card.poster.setImageDrawable(null)
+            card.root.setOnFocusChangeListener(null)
+            card.root.setOnClickListener(null)
+            card.root.scaleX = 1f
+            card.root.scaleY = 1f
+            card.root.foreground = cardForeground(false)
         }
     }
 
@@ -560,6 +754,12 @@ class MainActivity : Activity() {
             values.clear()
             values.addAll(items)
             notifyDataSetChanged()
+        }
+
+        fun notifyPlaybackPendingChanged(remotePath: String?) {
+            if (remotePath.isNullOrBlank()) return
+            val index = values.indexOfFirst { it.remotePath == remotePath }
+            if (index >= 0) notifyItemChanged(index)
         }
 
         override fun getItemCount(): Int = values.size
@@ -583,13 +783,14 @@ class MainActivity : Activity() {
     private inner class EpisodeViewHolder(private val card: EpisodeCardView) : RecyclerView.ViewHolder(card.root) {
         fun bind(item: VideoItem) {
             card.poster.setImageDrawable(null)
-            loadPoster(item.thumbnailUrl, card.poster, dp(232), dp(136))
+            loadPoster(item.thumbnailUrl, card.poster, dp(300), dp(169))
             card.title.text = item.title
             card.meta.text = cardMeta(item)
+            card.progress.visibility = if (pendingPlaybackPath == item.remotePath) View.VISIBLE else View.GONE
             card.root.setOnFocusChangeListener { view, hasFocus ->
-                view.background = panelBackground(hasFocus)
-                view.scaleX = if (hasFocus) 1.04f else 1f
-                view.scaleY = if (hasFocus) 1.04f else 1f
+                (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
+                view.scaleX = if (hasFocus) 1.025f else 1f
+                view.scaleY = if (hasFocus) 1.025f else 1f
                 if (hasFocus) {
                     focusedItem = item
                     status.text = "OK 播放 · ${cardMeta(item)}"
@@ -619,22 +820,39 @@ class MainActivity : Activity() {
             card.root.setOnKeyListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
-            card.root.background = panelBackground(false)
+            card.root.foreground = cardForeground(false)
+            card.progress.visibility = View.GONE
         }
     }
 
     private data class SeriesCardView(
-        val root: LinearLayout,
+        val root: FrameLayout,
         val poster: ImageView,
         val title: TextView,
         val meta: TextView,
     )
 
     private data class EpisodeCardView(
-        val root: LinearLayout,
+        val root: FrameLayout,
         val poster: ImageView,
         val title: TextView,
         val meta: TextView,
+        val progress: ProgressBar,
+    )
+
+    private data class SubscriptionCardView(
+        val root: FrameLayout,
+        val poster: ImageView,
+        val title: TextView,
+        val meta: TextView,
+    )
+
+    private data class LandscapeCardView(
+        val root: FrameLayout,
+        val poster: ImageView,
+        val title: TextView,
+        val meta: TextView,
+        val progress: ProgressBar,
     )
 
     private fun cardMeta(item: VideoItem): String {
@@ -647,25 +865,54 @@ class MainActivity : Activity() {
         }.distinct().joinToString(" · ").ifBlank { item.series }
     }
 
+    private fun recentPlaybackItems(): List<VideoItem> =
+        library.items
+            .map { item -> item to progressFor(item) }
+            .filter { (_, progress) -> progress.updatedAtMs > 0L }
+            .sortedWith(
+                compareByDescending<Pair<VideoItem, PlaybackProgress>> { it.second.updatedAtMs }
+                    .thenBy { it.first.title }
+            )
+            .map { it.first }
+
+    private fun libraryStatus(): String =
+        "${library.subscriptions.size} 个订阅 · ${library.series.size} 个剧集 · ${library.items.size} 个视频"
+
+    private fun sortSubtitlesForSelection(files: List<SubtitleFile>): List<SubtitleFile> =
+        files.sortedWith(
+            compareBy<SubtitleFile> { subtitleLanguageRank(it.label) }
+                .thenBy { it.label.lowercase() }
+        )
+
+    private fun subtitleLanguageRank(label: String): Int {
+        val normalized = label.lowercase()
+        val tokens = Regex("""(^|[._\-\s\[\]()])en(g|glish)?([._\-\s\[\]()]|$)""")
+        if (tokens.containsMatchIn(normalized) || "english" in normalized) return 0
+        val chinese = listOf("zh", "chs", "cht", "chi", "chinese", "简", "繁", "中字", "中文")
+        if (chinese.any { it in normalized }) return 2
+        return 1
+    }
+
 
     private fun startPlayback(item: VideoItem, fromBeginning: Boolean = false) {
         if (item.remotePath.isBlank()) {
             Toast.makeText(this, "缺少 AList 路径，无法播放", Toast.LENGTH_SHORT).show()
             return
         }
-        status.text = "正在申请播放直链..."
+        setPendingPlayback(item.remotePath)
         playbackExecutor.execute {
             val result = runCatching {
                 val playbackUrl = AListClient(AListConfig(), prefs).playbackUrlFor(item.remotePath)
                 cacheSubtitlesInBackground(item.subtitleResources)
                 PlaybackLaunch(
                     playbackUrl = playbackUrl,
-                    subtitles = cachedSubtitleFiles(item.subtitleResources),
+                    subtitles = sortSubtitlesForSelection(cachedSubtitleFiles(item.subtitleResources)),
                 )
             }
             mainHandler.post {
+                setPendingPlayback(null)
                 result.onSuccess { launch ->
-                    status.text = "${library.series.size} 个剧集 · ${library.items.size} 个视频"
+                    status.text = libraryStatus()
                     releasePosterBitmaps()
                     startActivity(
                         Intent(this, PlayerActivity::class.java)
@@ -691,7 +938,7 @@ class MainActivity : Activity() {
                     )
                 }.onFailure { error ->
                     Log.e(TAG, "Failed to start playback path=${item.remotePath}", error)
-                    status.text = "播放直链申请失败"
+                    status.text = "播放准备失败"
                     Toast.makeText(
                         this,
                         error.message?.takeIf { it.isNotBlank() } ?: "无法获取播放地址",
@@ -700,6 +947,13 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun setPendingPlayback(remotePath: String?) {
+        val previous = pendingPlaybackPath
+        pendingPlaybackPath = remotePath
+        episodeAdapter.notifyPlaybackPendingChanged(previous)
+        episodeAdapter.notifyPlaybackPendingChanged(remotePath)
     }
 
     private fun readVideoItems(dbFile: File, limit: Int? = null): List<VideoItem> {
@@ -927,7 +1181,20 @@ class MainActivity : Activity() {
                 )
             }
             .sortedWith(compareBy<SeriesSummary> { it.title == UNCATEGORIZED_SERIES }.thenBy { it.group }.thenBy { it.title })
-        return VideoLibrary(sortedItems, series)
+        val subscriptions = series
+            .groupBy { it.group.groupKey() }
+            .map { (key, subscriptionSeries) ->
+                val orderedSeries = subscriptionSeries.sortedWith(compareBy<SeriesSummary> { it.title })
+                SubscriptionSummary(
+                    key = key,
+                    title = orderedSeries.firstOrNull()?.group.orEmpty().ifBlank { "未分组" },
+                    posterUrl = orderedSeries.firstOrNull { it.posterUrl.isNotBlank() }?.posterUrl.orEmpty(),
+                    series = orderedSeries,
+                    videoCount = orderedSeries.sumOf { it.items.size },
+                )
+            }
+            .sortedWith(compareBy<SubscriptionSummary> { it.title == "未分组" }.thenBy { it.title })
+        return VideoLibrary(sortedItems, series, subscriptions)
     }
 
     private fun SQLiteDatabase.hasTable(name: String): Boolean {
@@ -1167,6 +1434,20 @@ class MainActivity : Activity() {
             if (focused) setStroke(dp(2), getColor(R.color.accent_green))
         }
 
+    private fun cardForeground(focused: Boolean): Drawable =
+        GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+            setColor(Color.TRANSPARENT)
+            if (focused) setStroke(dp(3), getColor(R.color.accent_green))
+        }
+
+    private fun tabBackground(active: Boolean): GradientDrawable =
+        GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+            setColor(getColor(if (active) R.color.surface_panel_focused else R.color.surface_panel))
+            if (active) setStroke(dp(1), getColor(R.color.accent_green))
+        }
+
     private fun formatDuration(seconds: Long): String {
         if (seconds <= 0L) return ""
         val hours = seconds / 3600
@@ -1243,6 +1524,7 @@ class MainActivity : Activity() {
     private data class VideoLibrary(
         val items: List<VideoItem>,
         val series: List<SeriesSummary>,
+        val subscriptions: List<SubscriptionSummary>,
     )
 
     private data class SeriesSummary(
@@ -1251,6 +1533,14 @@ class MainActivity : Activity() {
         val group: String,
         val posterUrl: String,
         val items: List<VideoItem>,
+    )
+
+    private data class SubscriptionSummary(
+        val key: String,
+        val title: String,
+        val posterUrl: String,
+        val series: List<SeriesSummary>,
+        val videoCount: Int,
     )
 
     private data class VideoItem(
@@ -1283,6 +1573,12 @@ class MainActivity : Activity() {
         val playbackUrl: String,
         val subtitles: List<SubtitleFile>,
     )
+
+    private enum class ContentTab(val title: String) {
+        RECENT("最近播放"),
+        SERIES("剧集"),
+        SUBSCRIPTIONS("订阅"),
+    }
 
     private data class AListConfig(
         val baseUrls: List<String> = listOf(
@@ -1451,6 +1747,7 @@ class MainActivity : Activity() {
         private const val EPISODE_GRID_COLUMNS = 6
         private const val VIEW_TYPE_SERIES = 1
         private const val VIEW_TYPE_EPISODE = 2
+        private const val VIEW_TYPE_SUBSCRIPTION = 3
         private const val PREF_DB_CACHE_AT = "db_cache_at_ms"
         private const val PREF_ALIST_TOKEN = "alist_token"
         private val VIDEO_RESOURCE_COLUMNS = arrayOf(

@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
 import androidx.media3.common.C
@@ -15,6 +16,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import java.security.MessageDigest
@@ -24,6 +27,9 @@ class PlayerActivity : Activity() {
     private var player: ExoPlayer? = null
     private lateinit var prefs: SharedPreferences
     private var remotePath: String = ""
+    private var subtitleOptions: List<SubtitleOption> = emptyList()
+    private var selectedSubtitleIndex: Int = 0
+    private var subtitleButton: ImageButton? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,10 +47,12 @@ class PlayerActivity : Activity() {
         val subtitleUris = intent.getStringArrayListExtra(EXTRA_SUBTITLE_URIS).orEmpty()
         val subtitleLabels = intent.getStringArrayListExtra(EXTRA_SUBTITLE_LABELS).orEmpty()
         val subtitleExtensions = intent.getStringArrayListExtra(EXTRA_SUBTITLE_EXTENSIONS).orEmpty()
+        subtitleOptions = buildSubtitleOptions(subtitleUris, subtitleLabels, subtitleExtensions)
 
         val playerView = PlayerView(this).apply {
             useController = true
             keepScreenOn = true
+            setShowSubtitleButton(subtitleOptions.isNotEmpty())
             setBackgroundColor(Color.BLACK)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -71,6 +79,7 @@ class PlayerActivity : Activity() {
                 )
             }
         })
+        playerView.post { configureSubtitleButton(playerView) }
 
         player = ExoPlayer.Builder(this).build().also { exoPlayer ->
             playerView.player = exoPlayer
@@ -89,8 +98,20 @@ class PlayerActivity : Activity() {
                         saveProgress(markWatched = true)
                     }
                 }
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    applySubtitleSelection(showToast = false)
+                    updateSubtitleButton()
+                }
             })
-            exoPlayer.setMediaItem(mediaItem(url, subtitleUris, subtitleLabels, subtitleExtensions))
+            exoPlayer.setMediaItem(mediaItem(url))
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .setPreferredTextLanguage(null)
+                .setSelectUndeterminedTextLanguage(false)
+                .build()
             if (startPositionMs > 0L) exoPlayer.seekTo(startPositionMs)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
@@ -135,19 +156,30 @@ class PlayerActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun mediaItem(
-        url: String,
-        subtitleUris: List<String>,
-        subtitleLabels: List<String>,
-        subtitleExtensions: List<String>,
-    ): MediaItem {
-        val subtitles = subtitleUris.mapIndexedNotNull { index, uri ->
-            val mimeType = subtitleMimeType(subtitleExtensions.getOrNull(index).orEmpty()) ?: return@mapIndexedNotNull null
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(uri))
+    private fun configureSubtitleButton(playerView: PlayerView) {
+        subtitleButton = playerView.findViewById(androidx.media3.ui.R.id.exo_subtitle)
+        subtitleButton?.apply {
+            visibility = if (subtitleOptions.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+            setOnClickListener {
+                if (subtitleOptions.isEmpty()) {
+                    Toast.makeText(this@PlayerActivity, "没有可用字幕", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                selectedSubtitleIndex = (selectedSubtitleIndex + 1) % (subtitleOptions.size + 1)
+                applySubtitleSelection(showToast = true)
+                updateSubtitleButton()
+            }
+        }
+        updateSubtitleButton()
+    }
+
+    private fun mediaItem(url: String): MediaItem {
+        val subtitles = subtitleOptions.mapNotNull { subtitle ->
+            val mimeType = subtitleMimeType(subtitle.extension) ?: return@mapNotNull null
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.uri))
                 .setMimeType(mimeType)
-                .setLanguage("zh")
-                .setLabel(subtitleLabels.getOrNull(index).orEmpty().ifBlank { "字幕 ${index + 1}" })
-                .setSelectionFlags(if (index == 0) C.SELECTION_FLAG_DEFAULT else 0)
+                .setLanguage(subtitle.language.takeIf { it.isNotBlank() })
+                .setLabel(subtitle.label)
                 .build()
         }
         return MediaItem.Builder()
@@ -156,6 +188,104 @@ class PlayerActivity : Activity() {
             .build()
     }
 
+    private fun applySubtitleSelection(showToast: Boolean) {
+        val exoPlayer = player ?: return
+        val builder = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        val subtitle = subtitleOptions.getOrNull(selectedSubtitleIndex - 1)
+        if (subtitle == null) {
+            exoPlayer.trackSelectionParameters = builder
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .setPreferredTextLanguage(null)
+                .setSelectUndeterminedTextLanguage(false)
+                .build()
+            if (showToast) Toast.makeText(this, "字幕已关闭", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val language = subtitle.language.takeIf { it.isNotBlank() }
+        findSelectedTextTrackOverride(exoPlayer.currentTracks, subtitle, selectedSubtitleIndex)?.let { override ->
+            builder.setOverrideForType(override)
+        }
+        exoPlayer.trackSelectionParameters = builder
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setPreferredTextLanguage(language)
+            .setSelectUndeterminedTextLanguage(language == null)
+            .build()
+        if (showToast) Toast.makeText(this, subtitle.label, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateSubtitleButton() {
+        subtitleButton?.apply {
+            setImageResource(
+                if (selectedSubtitleIndex == 0) {
+                    androidx.media3.ui.R.drawable.exo_ic_subtitle_off
+                } else {
+                    androidx.media3.ui.R.drawable.exo_ic_subtitle_on
+                }
+            )
+            contentDescription = subtitleOptions.getOrNull(selectedSubtitleIndex - 1)?.label ?: "字幕关闭"
+        }
+    }
+
+    private fun findSelectedTextTrackOverride(
+        tracks: Tracks,
+        subtitle: SubtitleOption,
+        selectedIndex: Int,
+    ): TrackSelectionOverride? {
+        val textTracks = tracks.groups
+            .filter { group -> group.type == C.TRACK_TYPE_TEXT }
+            .flatMap { group ->
+                (0 until group.length)
+                    .filter { index -> group.isTrackSupported(index, false) }
+                    .map { index -> group to index }
+            }
+        val ordered = textTracks.getOrNull(selectedIndex - 1)
+        if (ordered != null && ordered.formatMatches(subtitle)) {
+            return TrackSelectionOverride(ordered.first.mediaTrackGroup, ordered.second)
+        }
+        val matched = textTracks.firstOrNull { track -> track.formatMatches(subtitle) }
+        if (matched != null) {
+            return TrackSelectionOverride(matched.first.mediaTrackGroup, matched.second)
+        }
+        if (subtitleOptions.size == 1 && textTracks.size == 1) {
+            val only = textTracks.single()
+            return TrackSelectionOverride(only.first.mediaTrackGroup, only.second)
+        }
+        return null
+    }
+
+    private fun Pair<Tracks.Group, Int>.formatMatches(subtitle: SubtitleOption): Boolean {
+        val format = first.getTrackFormat(second)
+        val labelMatches = format.label.isNullOrBlank() || format.label == subtitle.label
+        val formatLanguage = normalizeLanguage(format.language.orEmpty())
+        val subtitleLanguage = normalizeLanguage(subtitle.language)
+        val languageMatches = formatLanguage.isBlank() ||
+            subtitleLanguage.isBlank() ||
+            formatLanguage == subtitleLanguage
+        return labelMatches && languageMatches
+    }
+
+    private fun buildSubtitleOptions(
+        uris: List<String>,
+        labels: List<String>,
+        extensions: List<String>,
+    ): List<SubtitleOption> =
+        uris.mapIndexedNotNull { index, uri ->
+            val extension = extensions.getOrNull(index).orEmpty()
+            if (subtitleMimeType(extension) == null) return@mapIndexedNotNull null
+            val label = labels.getOrNull(index).orEmpty().ifBlank { "字幕 ${index + 1}" }
+            SubtitleOption(
+                uri = uri,
+                label = label,
+                extension = extension,
+                language = languageFromLabel(label),
+            )
+        }.sortedWith(
+            compareBy<SubtitleOption> { subtitleLanguageRank(it.label) }
+                .thenBy { it.label.lowercase() }
+        )
+
     private fun subtitleMimeType(extension: String): String? =
         when (extension.lowercase()) {
             "srt" -> MimeTypes.APPLICATION_SUBRIP
@@ -163,6 +293,41 @@ class PlayerActivity : Activity() {
             "ass", "ssa" -> MimeTypes.TEXT_SSA
             "ttml", "xml", "dfxp" -> MimeTypes.APPLICATION_TTML
             else -> null
+        }
+
+    private fun languageFromLabel(label: String): String {
+        val normalized = label.lowercase()
+        return when {
+            Regex("""(^|[._\-\s\[\]()])en(g|glish)?([._\-\s\[\]()]|$)""").containsMatchIn(normalized) ||
+                "english" in normalized -> "en"
+            listOf("zh-hans", "chs", "简体").any { it in normalized } -> "zh-hans"
+            listOf("zh-hant", "cht", "繁体").any { it in normalized } -> "zh-hant"
+            listOf("zh", "chi", "chinese", "中字", "中文").any { it in normalized } -> "zh"
+            else -> ""
+        }
+    }
+
+    private fun subtitleLanguageRank(label: String): Int {
+        val normalized = label.lowercase()
+        if (Regex("""(^|[._\-\s\[\]()])en(g|glish)?([._\-\s\[\]()]|$)""").containsMatchIn(normalized) ||
+            "english" in normalized
+        ) {
+            return 0
+        }
+        if (listOf("zh", "chs", "cht", "chi", "chinese", "简", "繁", "中字", "中文").any { it in normalized }) {
+            return 2
+        }
+        return 1
+    }
+
+    private fun normalizeLanguage(language: String): String =
+        when (language.trim().lowercase()) {
+            "und" -> ""
+            "zh-cn", "zh-hans", "zh-sg" -> "zh-hans"
+            "zh-tw", "zh-hant", "zh-hk", "zh-mo" -> "zh-hant"
+            "en", "eng" -> "en"
+            "zh" -> "zh"
+            else -> language.trim().lowercase()
         }
 
     private fun saveProgress(markWatched: Boolean = false) {
@@ -185,6 +350,13 @@ class PlayerActivity : Activity() {
         MessageDigest.getInstance("SHA-256")
             .digest(toByteArray(StandardCharsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
+
+    private data class SubtitleOption(
+        val uri: String,
+        val label: String,
+        val extension: String,
+        val language: String,
+    )
 
     companion object {
         const val EXTRA_TITLE = "com.focuslock.videohub.extra.TITLE"
