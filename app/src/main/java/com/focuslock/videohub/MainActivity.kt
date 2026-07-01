@@ -101,6 +101,10 @@ class MainActivity : Activity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (isFocusInTabs()) {
+                moveTaskToBack(false)
+                return true
+            }
             if (currentSeries != null) {
                 currentSeries = null
                 renderCurrentTab()
@@ -108,7 +112,11 @@ class MainActivity : Activity() {
             }
             if (selectedTab == ContentTab.SUBSCRIPTIONS && selectedSubscription != null) {
                 selectedSubscription = null
-                renderSubscriptionsGrid()
+                renderCurrentTab()
+                return true
+            }
+            if (isFocusInContentArea()) {
+                focusSelectedTab()
                 return true
             }
             moveTaskToBack(false)
@@ -321,6 +329,24 @@ class MainActivity : Activity() {
     private fun focusSelectedTab() {
         if (!::tabsRow.isInitialized) return
         tabsRow.getChildAt(selectedTab.ordinal)?.requestFocus()
+    }
+
+    private fun isFocusInTabs(): Boolean =
+        currentFocus?.isDescendantOf(tabsRow) == true
+
+    private fun isFocusInContentArea(): Boolean {
+        val focused = currentFocus ?: return false
+        return (::posterGrid.isInitialized && posterGrid.findContainingItemView(focused) != null) ||
+            (::messagePanel.isInitialized && focused.isDescendantOf(messagePanel))
+    }
+
+    private fun View.isDescendantOf(parentView: View): Boolean {
+        var view: View? = this
+        while (view != null) {
+            if (view === parentView) return true
+            view = view.parent as? View
+        }
+        return false
     }
 
     private fun selectedTabViewId(): Int =
