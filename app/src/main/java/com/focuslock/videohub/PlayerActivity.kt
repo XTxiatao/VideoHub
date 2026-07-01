@@ -3,12 +3,19 @@ package com.focuslock.videohub
 import android.app.Activity
 import android.content.SharedPreferences
 import android.graphics.Color
+import android.graphics.PorterDuff
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
 import android.view.KeyEvent
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.media3.common.C
@@ -30,6 +37,19 @@ class PlayerActivity : Activity() {
     private var subtitleOptions: List<SubtitleOption> = emptyList()
     private var selectedSubtitleIndex: Int = 0
     private var subtitleButton: ImageButton? = null
+    private lateinit var playerView: PlayerView
+    private lateinit var controlsLayer: FrameLayout
+    private lateinit var playPauseButton: ImageButton
+    private lateinit var progressBar: SeekBar
+    private lateinit var timeText: TextView
+    private val controlsHandler = Handler(Looper.getMainLooper())
+    private val hideControlsRunnable = Runnable { hideControls() }
+    private val updateProgressRunnable = object : Runnable {
+        override fun run() {
+            updateProgress()
+            controlsHandler.postDelayed(this, 1000L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,37 +69,29 @@ class PlayerActivity : Activity() {
         val subtitleExtensions = intent.getStringArrayListExtra(EXTRA_SUBTITLE_EXTENSIONS).orEmpty()
         subtitleOptions = buildSubtitleOptions(subtitleUris, subtitleLabels, subtitleExtensions)
 
-        val playerView = PlayerView(this).apply {
-            useController = true
+        playerView = PlayerView(this).apply {
+            useController = false
             keepScreenOn = true
-            setShowSubtitleButton(subtitleOptions.isNotEmpty())
             setBackgroundColor(Color.BLACK)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
-        val titleView = TextView(this).apply {
-            text = title
-            setTextColor(Color.WHITE)
-            textSize = 18f
-            setPadding(dp(28), dp(22), dp(28), dp(12))
-            setBackgroundColor(Color.argb(132, 0, 0, 0))
-        }
+        controlsLayer = buildControlsLayer(title)
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(playerView)
-            if (title.isNotBlank()) {
-                addView(
-                    titleView,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ),
+            addView(
+                controlsLayer,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                 )
-            }
+            )
         })
-        playerView.post { configureSubtitleButton(playerView) }
+        updateSubtitleButton()
+        showControls()
 
         player = ExoPlayer.Builder(this).build().also { exoPlayer ->
             playerView.player = exoPlayer
@@ -97,6 +109,12 @@ class PlayerActivity : Activity() {
                     if (playbackState == Player.STATE_ENDED) {
                         saveProgress(markWatched = true)
                     }
+                    updatePlayPauseButton()
+                    updateProgress()
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    updatePlayPauseButton()
                 }
 
                 override fun onTracksChanged(tracks: Tracks) {
@@ -115,7 +133,9 @@ class PlayerActivity : Activity() {
             if (startPositionMs > 0L) exoPlayer.seekTo(startPositionMs)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
+            updatePlayPauseButton()
         }
+        controlsHandler.post(updateProgressRunnable)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -124,15 +144,27 @@ class PlayerActivity : Activity() {
             finish()
             return true
         }
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            showControls()
+        }
         if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
             player?.seekBack()
+            updateProgress()
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
             player?.seekForward()
+            updateProgress()
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER && controlsLayer.visibility == View.VISIBLE) {
+                val focused = currentFocus
+                if (focused is ImageButton && isControlView(focused)) {
+                    focused.performClick()
+                    return true
+                }
+            }
             player?.let { exoPlayer ->
                 if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                 return true
@@ -149,6 +181,7 @@ class PlayerActivity : Activity() {
 
     override fun onDestroy() {
         saveProgress()
+        controlsHandler.removeCallbacksAndMessages(null)
         player?.release()
         player = null
         super.onDestroy()
@@ -156,20 +189,161 @@ class PlayerActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun configureSubtitleButton(playerView: PlayerView) {
-        subtitleButton = playerView.findViewById(androidx.media3.ui.R.id.exo_subtitle)
-        subtitleButton?.apply {
-            visibility = if (subtitleOptions.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
-            setOnClickListener {
-                if (subtitleOptions.isEmpty()) {
-                    Toast.makeText(this@PlayerActivity, "没有可用字幕", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
+    private fun buildControlsLayer(title: String): FrameLayout =
+        FrameLayout(this).apply {
+            visibility = View.VISIBLE
+            setBackgroundResource(R.drawable.player_controls_gradient)
+            isFocusable = false
+            addView(topControls(title))
+            addView(bottomControls())
+        }
+
+    private fun topControls(title: String): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(34), dp(26), dp(34), dp(0))
+            addView(
+                TextView(this@PlayerActivity).apply {
+                    text = title
+                    setTextColor(Color.WHITE)
+                    textSize = 20f
+                    setShadowLayer(3f, 1f, 1f, Color.BLACK)
+                    setSingleLine(true)
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            addView(
+                ImageButton(this@PlayerActivity).apply {
+                    setImageResource(androidx.media3.ui.R.drawable.exo_ic_settings)
+                    setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
+                    background = getDrawable(R.drawable.player_control_button_background)
+                    contentDescription = "播放器设置"
+                    isFocusable = true
+                    scaleType = android.widget.ImageView.ScaleType.CENTER
+                    setOnClickListener {
+                        showControls()
+                        Toast.makeText(this@PlayerActivity, "暂无更多设置", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                LinearLayout.LayoutParams(dp(50), dp(50)).apply {
+                    marginEnd = dp(8)
+                },
+            )
+            subtitleButton = ImageButton(this@PlayerActivity).apply {
+                setImageResource(androidx.media3.ui.R.drawable.exo_ic_subtitle_on)
+                background = getDrawable(R.drawable.player_control_button_background)
+                contentDescription = "字幕关闭"
+                isFocusable = true
+                scaleType = android.widget.ImageView.ScaleType.CENTER
+                visibility = if (subtitleOptions.isEmpty()) View.GONE else View.VISIBLE
+                setOnClickListener {
+                    toggleSubtitles()
+                    showControls()
                 }
-                selectedSubtitleIndex = (selectedSubtitleIndex + 1) % (subtitleOptions.size + 1)
-                applySubtitleSelection(showToast = true)
-                updateSubtitleButton()
+            }
+            addView(subtitleButton, LinearLayout.LayoutParams(dp(50), dp(50)))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(92),
+                Gravity.TOP,
+            )
+        }
+
+    private fun bottomControls(): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(44), dp(0), dp(44), dp(34))
+            val row = LinearLayout(this@PlayerActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                playPauseButton = ImageButton(this@PlayerActivity).apply {
+                    setImageResource(androidx.media3.ui.R.drawable.exo_ic_pause_circle_filled)
+                    setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
+                    background = getDrawable(R.drawable.player_control_button_background)
+                    contentDescription = "播放或暂停"
+                    isFocusable = true
+                    scaleType = android.widget.ImageView.ScaleType.CENTER
+                    setOnClickListener {
+                        player?.let { exoPlayer ->
+                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        }
+                        showControls()
+                    }
+                }
+                addView(playPauseButton, LinearLayout.LayoutParams(dp(66), dp(66)))
+                timeText = TextView(this@PlayerActivity).apply {
+                    setTextColor(Color.WHITE)
+                    textSize = 15f
+                    setShadowLayer(3f, 1f, 1f, Color.BLACK)
+                    text = "00:00 / 00:00"
+                    setPadding(dp(20), 0, 0, 0)
+                }
+                addView(timeText, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(76)))
+            progressBar = SeekBar(this@PlayerActivity).apply {
+                max = PROGRESS_MAX
+                progress = 0
+                secondaryProgress = 0
+                splitTrack = false
+                isFocusable = false
+                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.argb(118, 255, 255, 255))
+                secondaryProgressTintList = android.content.res.ColorStateList.valueOf(Color.argb(168, 255, 255, 255))
+                setPadding(0, 0, 0, 0)
+            }
+            addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(160),
+                Gravity.BOTTOM,
+            )
+        }
+
+    private fun showControls(autoHide: Boolean = true) {
+        if (::controlsLayer.isInitialized) {
+            controlsLayer.visibility = View.VISIBLE
+            controlsLayer.alpha = 1f
+            if (::playPauseButton.isInitialized && currentFocus?.isShown != true) {
+                playPauseButton.requestFocus()
             }
         }
+        controlsHandler.removeCallbacks(hideControlsRunnable)
+        if (autoHide) {
+            controlsHandler.postDelayed(hideControlsRunnable, CONTROLS_HIDE_DELAY_MS)
+        }
+    }
+
+    private fun hideControls() {
+        if (::controlsLayer.isInitialized) {
+            controlsLayer.animate().cancel()
+            controlsLayer.animate()
+                .alpha(0f)
+                .setDuration(160L)
+                .withEndAction { controlsLayer.visibility = View.GONE }
+                .start()
+        }
+    }
+
+    private fun isControlView(view: View): Boolean {
+        var current: View? = view
+        while (current != null) {
+            if (current === controlsLayer) return true
+            current = current.parent as? View
+        }
+        return false
+    }
+
+    private fun toggleSubtitles() {
+        if (subtitleOptions.isEmpty()) {
+            Toast.makeText(this, "没有可用字幕", Toast.LENGTH_SHORT).show()
+            return
+        }
+        selectedSubtitleIndex = if (selectedSubtitleIndex == 0) 1 else 0
+        applySubtitleSelection(showToast = true)
         updateSubtitleButton()
     }
 
@@ -217,14 +391,55 @@ class PlayerActivity : Activity() {
 
     private fun updateSubtitleButton() {
         subtitleButton?.apply {
-            setImageResource(
-                if (selectedSubtitleIndex == 0) {
-                    androidx.media3.ui.R.drawable.exo_ic_subtitle_off
-                } else {
-                    androidx.media3.ui.R.drawable.exo_ic_subtitle_on
-                }
+            val enabled = selectedSubtitleIndex != 0
+            visibility = if (subtitleOptions.isEmpty()) View.GONE else View.VISIBLE
+            setImageResource(androidx.media3.ui.R.drawable.exo_ic_subtitle_on)
+            setColorFilter(
+                if (enabled) Color.WHITE else Color.rgb(145, 145, 145),
+                PorterDuff.Mode.SRC_IN,
             )
-            contentDescription = subtitleOptions.getOrNull(selectedSubtitleIndex - 1)?.label ?: "字幕关闭"
+            alpha = if (enabled) 1f else 0.62f
+            contentDescription = if (enabled) {
+                "字幕开启，${subtitleOptions.firstOrNull()?.label.orEmpty()}"
+            } else {
+                "字幕关闭"
+            }
+        }
+    }
+
+    private fun updatePlayPauseButton() {
+        if (!::playPauseButton.isInitialized) return
+        val isPlaying = player?.isPlaying == true
+        playPauseButton.setImageResource(
+            if (isPlaying) {
+                androidx.media3.ui.R.drawable.exo_ic_pause_circle_filled
+            } else {
+                androidx.media3.ui.R.drawable.exo_ic_play_circle_filled
+            }
+        )
+        playPauseButton.contentDescription = if (isPlaying) "暂停" else "播放"
+    }
+
+    private fun updateProgress() {
+        if (!::progressBar.isInitialized || !::timeText.isInitialized) return
+        val exoPlayer = player ?: return
+        val duration = exoPlayer.duration.takeIf { it > 0L } ?: 0L
+        val position = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val buffered = exoPlayer.bufferedPosition.coerceAtLeast(position)
+        progressBar.progress = if (duration > 0L) ((position * PROGRESS_MAX) / duration).toInt() else 0
+        progressBar.secondaryProgress = if (duration > 0L) ((buffered * PROGRESS_MAX) / duration).toInt() else 0
+        timeText.text = "${formatTime(position)} / ${formatTime(duration)}"
+    }
+
+    private fun formatTime(ms: Long): String {
+        val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
+        val hours = totalSeconds / 3600L
+        val minutes = (totalSeconds % 3600L) / 60L
+        val seconds = totalSeconds % 60L
+        return if (hours > 0L) {
+            "%d:%02d:%02d".format(hours, minutes, seconds)
+        } else {
+            "%02d:%02d".format(minutes, seconds)
         }
     }
 
@@ -366,5 +581,7 @@ class PlayerActivity : Activity() {
         const val EXTRA_SUBTITLE_URIS = "com.focuslock.videohub.extra.SUBTITLE_URIS"
         const val EXTRA_SUBTITLE_LABELS = "com.focuslock.videohub.extra.SUBTITLE_LABELS"
         const val EXTRA_SUBTITLE_EXTENSIONS = "com.focuslock.videohub.extra.SUBTITLE_EXTENSIONS"
+        private const val CONTROLS_HIDE_DELAY_MS = 4200L
+        private const val PROGRESS_MAX = 1000
     }
 }
