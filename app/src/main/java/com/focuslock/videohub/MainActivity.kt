@@ -32,12 +32,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.ArrayList
 import java.util.Collections
+import java.util.Locale
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
 
@@ -979,18 +981,49 @@ class MainActivity : Activity() {
     }
 
     private fun playbackQueueFor(item: VideoItem): List<VideoItem> {
-        val candidates = when {
-            currentSeries != null -> currentSeries?.items.orEmpty()
-            selectedTab == ContentTab.RECENT -> recentPlaybackItems()
-            selectedTab == ContentTab.SUBSCRIPTIONS && selectedSubscription != null ->
-                selectedSubscription?.series.orEmpty().flatMap { it.items }
-            else -> library.items
-        }
-        val queue = candidates
+        val serverQueue = serverCollectionQueueFor(item)
+        if (serverQueue.isNotEmpty()) return serverQueue
+        val fallbackQueue = library.series
+            .firstOrNull { series -> series.items.any { it.remotePath == item.remotePath } }
+            ?.items
+            .orEmpty()
             .filter { it.remotePath.isNotBlank() }
             .distinctBy { it.remotePath }
-        return if (queue.any { it.remotePath == item.remotePath }) queue else listOf(item)
+        return if (fallbackQueue.any { it.remotePath == item.remotePath }) fallbackQueue else listOf(item)
     }
+
+    private fun serverCollectionQueueFor(item: VideoItem): List<VideoItem> {
+        val queue = when {
+            item.isArchiveVideo() -> {
+                val key = item.archiveCollectionKey()
+                library.items.filter { candidate ->
+                    candidate.isArchiveVideo() && candidate.archiveCollectionKey() == key
+                }
+            }
+            item.isYouTubeSubscriptionVideo() -> {
+                val key = item.youtubeCollectionKey()
+                library.items.filter { candidate ->
+                    candidate.isYouTubeSubscriptionVideo() && candidate.youtubeCollectionKey() == key
+                }
+            }
+            else -> {
+                val key = item.genericServerCollectionKey()
+                if (key.isBlank()) emptyList() else {
+                    library.items.filter { candidate -> candidate.genericServerCollectionKey() == key }
+                }
+            }
+        }
+            .filter { it.remotePath.isNotBlank() }
+            .distinctBy { it.remotePath }
+            .sortedWith(serverQueueComparator())
+        return if (queue.size > 1 && queue.any { it.remotePath == item.remotePath }) queue else emptyList()
+    }
+
+    private fun serverQueueComparator(): Comparator<VideoItem> =
+        compareBy<VideoItem> { it.episodeSort }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+            .thenByDescending { it.updatedSortKey() }
+            .thenBy { it.id.ifBlank { it.remotePath } }
 
     private fun readVideoItems(dbFile: File, limit: Int? = null): List<VideoItem> {
         val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
@@ -1084,6 +1117,17 @@ class MainActivity : Activity() {
                 .put("episodeSort", item.episodeSort)
                 .put("durationSeconds", item.durationSeconds)
                 .put("sourceLanguage", item.sourceLanguage)
+                .put("id", item.id)
+                .put("sourceKind", item.sourceKind)
+                .put("storageKind", item.storageKind)
+                .put("sourceUrl", item.sourceUrl)
+                .put("sourceTitle", item.sourceTitle)
+                .put("collectionId", item.collectionId)
+                .put("collectionTitle", item.collectionTitle)
+                .put("canonicalPath", item.canonicalPath)
+                .put("uploadDate", item.uploadDate)
+                .put("updatedAt", item.updatedAt)
+                .put("downloadedAt", item.downloadedAt)
                 .put("subtitleResources", subtitleResourcesToJson(item.subtitleResources)))
         }
         temp.writeText(values.toString())
@@ -1103,10 +1147,21 @@ class MainActivity : Activity() {
             episodeSort = optInt("episodeSort", Int.MAX_VALUE),
             durationSeconds = optLong("durationSeconds", 0L),
             sourceLanguage = optString("sourceLanguage"),
+            id = optString("id"),
+            sourceKind = optString("sourceKind"),
+            storageKind = optString("storageKind"),
+            sourceUrl = optString("sourceUrl"),
+            sourceTitle = optString("sourceTitle"),
+            collectionId = optString("collectionId"),
+            collectionTitle = optString("collectionTitle"),
+            canonicalPath = optString("canonicalPath"),
+            uploadDate = optString("uploadDate"),
+            updatedAt = optString("updatedAt"),
+            downloadedAt = optString("downloadedAt"),
             subtitleResources = parseSubtitleResources(optJSONArray("subtitleResources")),
         )
 
-    private fun startupSnapshotFile(): File = File(cacheDir, "startup_wall_snapshot_v2.json")
+    private fun startupSnapshotFile(): File = File(cacheDir, "startup_wall_snapshot_v3.json")
 
     private fun android.database.Cursor.toVideoItemFromResource(): VideoItem =
         videoItem(
@@ -1117,6 +1172,17 @@ class MainActivity : Activity() {
             sourceLanguage = value("source_language", "sourceLanguage", "language", "source_lang"),
             remotePath = value("relative_path", "path", "file_path", "remote_path", "alist_path", "source_path", "video_url"),
             durationSeconds = longValue("duration", "duration_seconds"),
+            id = value("id", "video_id"),
+            sourceKind = value("source_kind", "sourceKind"),
+            storageKind = value("storage_kind", "storageKind"),
+            sourceUrl = value("source_url", "sourceUrl"),
+            sourceTitle = value("source_title", "source"),
+            collectionId = value("collection_id", "collectionId"),
+            collectionTitle = value("collection_title", "series_title", "album_title", "playlist_title"),
+            canonicalPath = value("canonical_path", "canonicalPath"),
+            uploadDate = value("upload_date", "uploadDate", "published_at", "publishedAt"),
+            updatedAt = value("updated_at", "updatedAt", "metadata_cached_at", "metadataCachedAt"),
+            downloadedAt = value("downloaded_at", "downloadedAt"),
             subtitles = subtitleResources(
                 subtitlesJson = value("subtitles_json", "subtitle_paths_json", "subtitle_candidates_json"),
                 candidatesJson = value("subtitle_candidates_json", "subtitle_paths_json"),
@@ -1148,6 +1214,17 @@ class MainActivity : Activity() {
                 "video_url",
             ),
             durationSeconds = longValue("duration", "duration_seconds"),
+            id = value("id", "video_id"),
+            sourceKind = value("source_kind", "sourceKind"),
+            storageKind = value("storage_kind", "storageKind"),
+            sourceUrl = value("source_url", "sourceUrl"),
+            sourceTitle = value("source_title", "source"),
+            collectionId = value("collection_id", "collectionId"),
+            collectionTitle = value("collection_title", "series_title", "album_title", "playlist_title"),
+            canonicalPath = value("canonical_path", "canonicalPath"),
+            uploadDate = value("upload_date", "uploadDate", "published_at", "publishedAt"),
+            updatedAt = value("updated_at", "updatedAt", "metadata_cached_at", "metadataCachedAt"),
+            downloadedAt = value("downloaded_at", "downloadedAt"),
             subtitles = subtitleResources(
                 subtitlesJson = value("subtitles_json", "subtitle_candidates_json", "subtitle_paths_json"),
                 candidatesJson = value("subtitle_candidates_json", "subtitle_paths_json"),
@@ -1168,6 +1245,17 @@ class MainActivity : Activity() {
         sourceLanguage: String,
         remotePath: String,
         durationSeconds: Long,
+        id: String,
+        sourceKind: String,
+        storageKind: String,
+        sourceUrl: String,
+        sourceTitle: String,
+        collectionId: String,
+        collectionTitle: String,
+        canonicalPath: String,
+        uploadDate: String,
+        updatedAt: String,
+        downloadedAt: String,
         subtitles: List<SubtitleResource>,
         thumbnail: String?,
     ): VideoItem {
@@ -1191,6 +1279,17 @@ class MainActivity : Activity() {
             episodeSort = episodeSortKey(title),
             durationSeconds = durationSeconds,
             sourceLanguage = sourceLanguage,
+            id = id,
+            sourceKind = sourceKind,
+            storageKind = storageKind,
+            sourceUrl = sourceUrl,
+            sourceTitle = sourceTitle,
+            collectionId = collectionId,
+            collectionTitle = collectionTitle,
+            canonicalPath = canonicalPath,
+            uploadDate = uploadDate,
+            updatedAt = updatedAt,
+            downloadedAt = downloadedAt,
             subtitleResources = subtitles,
         )
     }
@@ -1231,6 +1330,120 @@ class MainActivity : Activity() {
             }
             .sortedWith(compareBy<SubscriptionSummary> { it.title == "未分组" }.thenBy { it.title })
         return VideoLibrary(sortedItems, series, subscriptions)
+    }
+
+    private fun VideoItem.isArchiveVideo(): Boolean {
+        if (sourceKind.trim() == VIDEO_SCOPE_KIND_ARCHIVE_115 || sourceKind.trim() == "other_video") return true
+        if (isOneOneFiveSourceUrl(sourceUrl)) return true
+        if (canonicalPath.trim().replace('\\', '/').startsWith("video/library/archive115/")) return true
+        return false
+    }
+
+    private fun VideoItem.archiveCollectionKey(): String =
+        collectionId.trim()
+            .ifBlank { sourceUrl.trim().trimEnd('/') }
+            .ifBlank { sourceTitle.trim() }
+            .ifBlank { collectionTitle.trim() }
+            .ifBlank { seriesKey() }
+
+    private fun VideoItem.isYouTubeSubscriptionVideo(): Boolean =
+        sourceKind.trim() == "youtube_subscription" ||
+            canonicalPath.trim().replace('\\', '/').trim('/').startsWith("video/library/youtube/") ||
+            isYouTubeSourceUrl(sourceUrl)
+
+    private fun VideoItem.youtubeCollectionKey(): String =
+        canonicalLibraryCollectionSegment()?.let { "library:${it.normalizedKeyPart()}" }
+            ?: collectionId.normalizedKeyPart()?.let { "collection:$it" }
+            ?: collectionTitle.normalizedKeyPart()?.let { "collectionTitle:$it" }
+            ?: sourceTitle.normalizedKeyPart()?.let { "sourceTitle:$it" }
+            ?: group.normalizedKeyPart()?.let { "uploader:$it" }
+            ?: normalizeSourceGroupKey(sourceUrl).normalizedKeyPart()?.let { "sourceUrl:$it" }
+            ?: id.normalizedKeyPart()?.let { "id:$it" }
+            ?: "youtube"
+
+    private fun VideoItem.genericServerCollectionKey(): String =
+        collectionId.trim().takeIf { it.isNotBlank() }?.let { "collection:$it" }
+            ?: canonicalPathCollectionKey().takeIf { it.isNotBlank() }?.let { "path:$it" }
+            ?: sourceUrl.trim().takeIf { it.isNotBlank() }?.let { "source:${normalizeSourceGroupKey(it)}" }
+            ?: ""
+
+    private fun VideoItem.canonicalLibraryCollectionSegment(): String? {
+        val path = canonicalPath.trim().replace('\\', '/').trim('/')
+        val prefix = "video/library/youtube/"
+        if (!path.startsWith(prefix)) return null
+        val parts = path.split('/').filter { it.isNotBlank() }
+        if (parts.size < 5 || parts.take(3).joinToString("/") != "video/library/youtube") return null
+        val collection = parts[3].trim()
+        val videoDir = parts[4].trim()
+        if (collection.isBlank()) return null
+        if (videoDir == id.trim()) return null
+        return collection
+    }
+
+    private fun VideoItem.canonicalPathCollectionKey(): String {
+        val parts = canonicalPath.trim().replace('\\', '/').trim('/').split('/').filter { it.isNotBlank() }
+        return when {
+            parts.size >= 5 && parts.take(3).joinToString("/") == "video/library/archive115" -> parts[3]
+            parts.size >= 5 && parts.take(3).joinToString("/") == "video/library/youtube" -> parts[3]
+            parts.size >= 2 -> parts.dropLast(1).joinToString("/")
+            else -> ""
+        }
+    }
+
+    private fun VideoItem.updatedSortKey(): Long =
+        listOf(updatedAt, downloadedAt, uploadDate)
+            .asSequence()
+            .map { timestampSortKey(it) }
+            .firstOrNull { it > 0L }
+            ?: uploadDate.filter { it.isDigit() }.takeIf { it.length >= 8 }?.take(8)?.toLongOrNull()
+            ?: 0L
+
+    private fun isOneOneFiveSourceUrl(sourceUrl: String): Boolean {
+        val value = sourceUrl.trim()
+        if (value.isBlank()) return false
+        val parsed = runCatching { URI(if (value.contains("://")) value else "https://$value") }.getOrNull() ?: return false
+        val host = parsed.host.orEmpty().lowercase(Locale.ROOT)
+        val path = parsed.path.orEmpty()
+        return host == "local.focuslock" && path.startsWith("/library/")
+    }
+
+    private fun isYouTubeSourceUrl(sourceUrl: String): Boolean {
+        val value = sourceUrl.trim()
+        if (value.isBlank()) return false
+        val parsed = runCatching { URI(if (value.contains("://")) value else "https://$value") }.getOrNull() ?: return false
+        val host = parsed.host.orEmpty().lowercase(Locale.ROOT)
+        return host == "youtube.com" ||
+            host == "www.youtube.com" ||
+            host == "m.youtube.com" ||
+            host == "youtu.be" ||
+            host.endsWith(".youtube.com")
+    }
+
+    private fun normalizeSourceGroupKey(sourceUrl: String): String {
+        val value = sourceUrl.trim()
+        if (value.isBlank()) return ""
+        return runCatching {
+            val uri = URI(if (value.contains("://")) value else "https://$value")
+            val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+            val path = uri.path.orEmpty().trimEnd('/')
+            "$host$path".ifBlank { value }
+        }.getOrDefault(value).lowercase(Locale.ROOT)
+    }
+
+    private fun String.normalizedKeyPart(): String? {
+        val normalized = trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
+        return normalized.takeIf { it.isNotBlank() }
+    }
+
+    private fun timestampSortKey(value: String): Long {
+        val trimmed = value.trim()
+        if (trimmed.isBlank()) return 0L
+        val digits = trimmed.filter { it.isDigit() }
+        return when {
+            digits.length >= 14 -> digits.take(14).toLongOrNull() ?: 0L
+            digits.length >= 8 -> digits.take(8).toLongOrNull()?.times(100_000_000L) ?: 0L
+            else -> 0L
+        }
     }
 
     private fun SQLiteDatabase.hasTable(name: String): Boolean {
@@ -1688,6 +1901,17 @@ class MainActivity : Activity() {
         val episodeSort: Int,
         val durationSeconds: Long,
         val sourceLanguage: String,
+        val id: String,
+        val sourceKind: String,
+        val storageKind: String,
+        val sourceUrl: String,
+        val sourceTitle: String,
+        val collectionId: String,
+        val collectionTitle: String,
+        val canonicalPath: String,
+        val uploadDate: String,
+        val updatedAt: String,
+        val downloadedAt: String,
         val subtitleResources: List<SubtitleResource>,
     )
 
@@ -1891,11 +2115,14 @@ class MainActivity : Activity() {
         private const val VIEW_TYPE_SERIES = 1
         private const val VIEW_TYPE_EPISODE = 2
         private const val VIEW_TYPE_SUBSCRIPTION = 3
+        private const val VIDEO_SCOPE_KIND_ARCHIVE_115 = "archive115"
         private const val PREF_DB_CACHE_AT = "db_cache_at_ms"
         private const val PREF_ALIST_TOKEN = "alist_token"
         private val VIDEO_RESOURCE_COLUMNS = arrayOf(
             "title",
             "name",
+            "id",
+            "video_id",
             "uploader",
             "channel_title",
             "owner",
@@ -1903,10 +2130,20 @@ class MainActivity : Activity() {
             "source_title",
             "source",
             "platform",
+            "source_kind",
+            "sourceKind",
+            "storage_kind",
+            "storageKind",
+            "source_url",
+            "sourceUrl",
+            "collection_id",
+            "collectionId",
             "collection_title",
             "series_title",
             "album_title",
             "playlist_title",
+            "canonical_path",
+            "canonicalPath",
             "relative_path",
             "path",
             "file_path",
@@ -1916,6 +2153,16 @@ class MainActivity : Activity() {
             "video_url",
             "duration",
             "duration_seconds",
+            "upload_date",
+            "uploadDate",
+            "published_at",
+            "publishedAt",
+            "updated_at",
+            "updatedAt",
+            "metadata_cached_at",
+            "metadataCachedAt",
+            "downloaded_at",
+            "downloadedAt",
             "source_language",
             "sourceLanguage",
             "language",
