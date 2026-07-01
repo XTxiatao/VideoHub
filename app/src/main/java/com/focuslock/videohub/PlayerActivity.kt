@@ -1,6 +1,7 @@
 package com.focuslock.videohub
 
 import android.app.Activity
+import android.content.res.ColorStateList
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PorterDuff
@@ -27,6 +28,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -97,6 +99,7 @@ class PlayerActivity : Activity() {
             useController = false
             keepScreenOn = true
             setBackgroundColor(Color.BLACK)
+            applyFocusLockSubtitleStyle()
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -116,7 +119,7 @@ class PlayerActivity : Activity() {
         })
         updateSubtitleButton()
         updateQueueButtons()
-        showControls()
+        showControls(focusTarget = playPauseButton)
 
         player = ExoPlayer.Builder(this).build().also { exoPlayer ->
             playerView.player = exoPlayer
@@ -159,20 +162,30 @@ class PlayerActivity : Activity() {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             return super.onKeyDown(keyCode, event)
         }
-        if (!controlsVisible()) {
-            showControls()
+
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (controlsVisible()) {
+                hideControls()
+            } else {
+                saveProgress()
+                finish()
+            }
             return true
         }
 
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            saveProgress()
-            finish()
-            return true
+        if (!controlsVisible()) {
+            return handleHiddenControlsKey(keyCode)
         }
 
         showControls()
         val focused = currentFocus
         if (focused != null && isControlView(focused)) {
+            if (focused === progressBar &&
+                (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
+            ) {
+                seekFromProgressKey(keyCode)
+                return true
+            }
             if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                 focused.performClick()
                 return true
@@ -189,31 +202,43 @@ class PlayerActivity : Activity() {
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                player?.seekBack()
-                updateProgress()
+                showControls(focusTarget = progressBar)
+                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_LEFT)
                 true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                player?.seekForward()
-                updateProgress()
+                showControls(focusTarget = progressBar)
+                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
                 true
             }
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                showControls(focusTarget = playPauseButton)
                 togglePlayback()
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                showControls(focusTarget = playPauseButton)
                 player?.play()
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                showControls(focusTarget = playPauseButton)
                 player?.pause()
                 true
             }
             else -> super.onKeyDown(keyCode, event)
+        }
+    }
+
+    override fun onBackPressed() {
+        if (controlsVisible()) {
+            hideControls()
+        } else {
+            saveProgress()
+            super.onBackPressed()
         }
     }
 
@@ -233,6 +258,24 @@ class PlayerActivity : Activity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun PlayerView.applyFocusLockSubtitleStyle() {
+        subtitleView?.apply {
+            setApplyEmbeddedStyles(false)
+            setApplyEmbeddedFontSizes(false)
+            setStyle(
+                CaptionStyleCompat(
+                    Color.WHITE,
+                    Color.TRANSPARENT,
+                    Color.TRANSPARENT,
+                    CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                    Color.argb(220, 0, 0, 0),
+                    null,
+                ),
+            )
+            setBottomPaddingFraction(0.08f)
+        }
+    }
 
     private fun buildControlsLayer(): FrameLayout =
         FrameLayout(this).apply {
@@ -290,19 +333,38 @@ class PlayerActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(44), dp(0), dp(44), dp(30))
+            val progressRow = LinearLayout(this@PlayerActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             progressBar = SeekBar(this@PlayerActivity).apply {
                 max = PROGRESS_MAX
                 progress = 0
                 secondaryProgress = 0
                 splitTrack = false
-                isFocusable = false
-                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-                progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-                progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.argb(118, 255, 255, 255))
-                secondaryProgressTintList = android.content.res.ColorStateList.valueOf(Color.argb(168, 255, 255, 255))
+                isFocusable = true
+                isClickable = true
                 setPadding(0, 0, 0, 0)
+                setOnFocusChangeListener { _, hasFocus -> setProgressBarTint(hasFocus) }
             }
-            addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)))
+            setProgressBarTint(false)
+            progressRow.addView(
+                progressBar,
+                LinearLayout.LayoutParams(0, dp(42), 1f),
+            )
+            timeText = TextView(this@PlayerActivity).apply {
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                setShadowLayer(3f, 1f, 1f, Color.BLACK)
+                text = "00:00 / 00:00"
+                gravity = Gravity.CENTER_VERTICAL or Gravity.END
+                setPadding(dp(20), 0, 0, 0)
+            }
+            progressRow.addView(
+                timeText,
+                LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.MATCH_PARENT),
+            )
+            addView(progressRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
             val row = LinearLayout(this@PlayerActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
@@ -347,23 +409,11 @@ class PlayerActivity : Activity() {
                     }
                 }
                 addView(nextButton, controlLayoutParams())
-
-                timeText = TextView(this@PlayerActivity).apply {
-                    setTextColor(Color.WHITE)
-                    textSize = 15f
-                    setShadowLayer(3f, 1f, 1f, Color.BLACK)
-                    text = "00:00 / 00:00"
-                    setPadding(dp(18), 0, 0, 0)
-                }
-                addView(
-                    timeText,
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
-                )
             }
             addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(76)))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(160),
+                dp(174),
                 Gravity.BOTTOM,
             )
         }
@@ -397,13 +447,14 @@ class PlayerActivity : Activity() {
             isClickable = true
         }
 
-    private fun showControls(autoHide: Boolean = true) {
+    private fun showControls(autoHide: Boolean = true, focusTarget: View? = null) {
         if (::controlsLayer.isInitialized) {
             controlsLayer.animate().cancel()
             controlsLayer.visibility = View.VISIBLE
             controlsLayer.alpha = 1f
-            if (::speedButton.isInitialized && currentFocus?.isShown != true) {
-                speedButton.requestFocus()
+            when {
+                focusTarget != null && focusTarget.isShown && focusTarget.isFocusable -> focusTarget.requestFocus()
+                ::speedButton.isInitialized && currentFocus?.isShown != true -> speedButton.requestFocus()
             }
         }
         controlsHandler.removeCallbacks(hideControlsRunnable)
@@ -426,6 +477,44 @@ class PlayerActivity : Activity() {
     private fun controlsVisible(): Boolean =
         ::controlsLayer.isInitialized && controlsLayer.visibility == View.VISIBLE && controlsLayer.alpha > 0f
 
+    private fun handleHiddenControlsKey(keyCode: Int): Boolean {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                showControls(focusTarget = playPauseButton)
+                togglePlayback()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                showControls(focusTarget = playPauseButton)
+                player?.play()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                showControls(focusTarget = playPauseButton)
+                player?.pause()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT,
+            KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                showControls(focusTarget = progressBar)
+                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_LEFT)
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                showControls(focusTarget = progressBar)
+                seekFromProgressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+                true
+            }
+            else -> {
+                showControls()
+                true
+            }
+        }
+    }
+
     private fun isControlView(view: View): Boolean {
         var current: View? = view
         while (current != null) {
@@ -444,6 +533,25 @@ class PlayerActivity : Activity() {
                 exoPlayer.play()
             }
         }
+    }
+
+    private fun seekFromProgressKey(keyCode: Int) {
+        val exoPlayer = player ?: return
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> exoPlayer.seekBack()
+            KeyEvent.KEYCODE_DPAD_RIGHT -> exoPlayer.seekForward()
+            else -> return
+        }
+        updateProgress()
+    }
+
+    private fun setProgressBarTint(focused: Boolean) {
+        if (!::progressBar.isInitialized) return
+        val active = if (focused) Color.rgb(77, 166, 255) else Color.WHITE
+        progressBar.thumbTintList = ColorStateList.valueOf(active)
+        progressBar.progressTintList = ColorStateList.valueOf(active)
+        progressBar.progressBackgroundTintList = ColorStateList.valueOf(Color.argb(118, 255, 255, 255))
+        progressBar.secondaryProgressTintList = ColorStateList.valueOf(Color.argb(168, 255, 255, 255))
     }
 
     private fun cyclePlaybackSpeed() {
