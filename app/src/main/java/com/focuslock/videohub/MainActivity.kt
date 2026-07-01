@@ -48,6 +48,7 @@ class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var sidebar: LinearLayout
     private lateinit var contentRows: LinearLayout
+    private lateinit var rowsScroll: ScrollView
     private lateinit var status: TextView
     private lateinit var sectionTitle: TextView
     private lateinit var heroPoster: ImageView
@@ -60,6 +61,9 @@ class MainActivity : Activity() {
     private var focusedItem: VideoItem? = null
     private var lastRefreshMs: Long = 0L
     private var appStartMs: Long = 0L
+    private var seriesSections: List<SeriesSection> = emptyList()
+    private var renderedSeriesSectionCount: Int = 0
+    private var loadMoreSeriesView: View? = null
     private val posterTargets = Collections.newSetFromMap(WeakHashMap<ImageView, Boolean>())
     @Volatile private var posterLoadGeneration: Int = 0
 
@@ -167,8 +171,16 @@ class MainActivity : Activity() {
             dp(264),
         ).apply { setMargins(0, dp(18), 0, dp(12)) })
 
-        val rowsScroll = ScrollView(this).apply {
+        rowsScroll = ScrollView(this).apply {
             isFillViewport = true
+            setOnScrollChangeListener { scrollView, _, _, _, _ ->
+                if (seriesSections.isNotEmpty() &&
+                    renderedSeriesSectionCount < seriesSections.size &&
+                    !scrollView.canScrollVertically(1)
+                ) {
+                    appendSeriesSections(SERIES_SECTION_BATCH_SIZE)
+                }
+            }
         }
         contentRows = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -255,28 +267,54 @@ class MainActivity : Activity() {
         val now = System.currentTimeMillis()
         val dbFile = File(cacheDir, "video_library.db")
         val hasCachedDb = dbFile.isFile && dbFile.length() > 0L
-        val cacheFresh = hasCachedDb && (now - lastRefreshMs) < DB_CACHE_TTL_MS &&
-            prefs.getLong(PREF_DB_CACHE_AT, 0L).let { it > 0L && now - it < DB_CACHE_TTL_MS }
+        val cachedAt = prefs.getLong(PREF_DB_CACHE_AT, 0L)
+            .takeIf { it > 0L }
+            ?: dbFile.lastModified().takeIf { it > 0L }
+            ?: lastRefreshMs
+        val cacheFresh = hasCachedDb && cachedAt > 0L && now - cachedAt < DB_CACHE_TTL_MS
+        if (cacheFresh) lastRefreshMs = cachedAt
 
         // Fast path: open the cached DB immediately, show last known video wall, then refresh in background.
         if (hasCachedDb) {
-            status.text = "正在读取本地缓存..."
+            val showedSnapshot = renderStartupSnapshot()
+            if (!showedSnapshot) status.text = "正在读取本地缓存..."
             dataExecutor.execute {
-                val cached = runCatching { buildVideoLibrary(readVideoItems(dbFile)) }
-                mainHandler.post {
-                    cached.onSuccess { loadedLibrary ->
-                        library = loadedLibrary
-                        selectedGroupKey = ALL_GROUP_KEY
-                        renderSidebar()
-                        renderSelectedGroup()
-                        status.text = if (loadedLibrary.items.isEmpty()) {
-                            "没有视频资源"
-                        } else {
-                            "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组" +
-                                " · 启动 ${(System.currentTimeMillis() - appStartMs) / 1000.0}s" +
-                                if (cacheFresh) "" else "（后台刷新中...）"
+                val cached = runCatching {
+                    val previewItems = readVideoItems(dbFile, STARTUP_CACHE_ITEM_LIMIT)
+                    writeStartupSnapshot(previewItems)
+                    buildVideoLibrary(previewItems)
+                }
+                if (!showedSnapshot) {
+                    mainHandler.post {
+                        cached.onSuccess { loadedLibrary ->
+                            library = loadedLibrary
+                            selectedGroupKey = ALL_GROUP_KEY
+                            renderSidebar()
+                            renderSelectedGroup()
+                            status.text = if (loadedLibrary.items.isEmpty()) {
+                                "没有视频资源"
+                            } else {
+                                "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组" +
+                                    " · 启动 ${(System.currentTimeMillis() - appStartMs) / 1000.0}s" +
+                                    if (cacheFresh) "" else "（后台刷新中...）"
+                            }
+                            Log.i(TAG, "Startup to cached wall: ${System.currentTimeMillis() - appStartMs}ms")
                         }
-                        Log.i(TAG, "Startup to cached wall: ${System.currentTimeMillis() - appStartMs}ms")
+                    }
+                }
+                if (cacheFresh && cached.getOrNull()?.items?.size == STARTUP_CACHE_ITEM_LIMIT) {
+                    val fullCached = runCatching { buildVideoLibrary(readVideoItems(dbFile)) }
+                    mainHandler.post {
+                        fullCached.onSuccess { loadedLibrary ->
+                            library = loadedLibrary
+                            selectedGroupKey = ALL_GROUP_KEY
+                            renderSidebar()
+                            renderSelectedGroup()
+                            status.text = "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组"
+                            Log.i(TAG, "Full cached wall ready: ${System.currentTimeMillis() - appStartMs}ms")
+                        }.onFailure { error ->
+                            Log.w(TAG, "Full cached wall load failed, keeping startup wall", error)
+                        }
                     }
                 }
             }
@@ -298,7 +336,9 @@ class MainActivity : Activity() {
             client.downloadVideoDatabase(dbFile)
             prefs.edit().putLong(PREF_DB_CACHE_AT, System.currentTimeMillis()).apply()
             lastRefreshMs = System.currentTimeMillis()
-            buildVideoLibrary(readVideoItems(dbFile))
+            val items = readVideoItems(dbFile)
+            writeStartupSnapshot(items)
+            buildVideoLibrary(items)
         }
         mainHandler.post {
             result.onSuccess { loadedLibrary ->
@@ -388,8 +428,12 @@ class MainActivity : Activity() {
     }
 
     private fun renderVideoWall(items: List<VideoItem>) {
+        releasePosterBitmaps()
         contentRows.removeAllViews()
         focusedItem = null
+        seriesSections = emptyList()
+        renderedSeriesSectionCount = 0
+        loadMoreSeriesView = null
         if (items.isEmpty()) {
             renderMessage("没有视频资源", "当前分组下没有可显示的视频。")
             return
@@ -410,16 +454,27 @@ class MainActivity : Activity() {
         val subtitleItems = sortedItems.filter { it.subtitleResources.isNotEmpty() }
         addVideoSection("带字幕", "已发现外挂字幕资源", subtitleItems.take(16), showWhenEmpty = false)
 
-        sortedItems.groupBy { it.series }
+        seriesSections = sortedItems.groupBy { it.series }
             .toSortedMap(compareBy<String> { it == UNCATEGORIZED_SERIES }.thenBy { it })
-            .forEach { (series, seriesItems) ->
-                addVideoSection(
+            .map { (series, seriesItems) ->
+                SeriesSection(
                     title = series,
-                    subtitle = "${seriesItems.size} 集 · ${seriesItems.first().group}",
                     items = seriesItems.sortedWith(compareBy<VideoItem> { it.episodeSort }.thenBy { it.title }),
-                    showWhenEmpty = false,
                 )
-            }
+        }
+        appendSeriesSections(INITIAL_SERIES_SECTION_COUNT)
+    }
+
+    private fun renderStartupSnapshot(): Boolean {
+        val snapshotItems = runCatching { readStartupSnapshot() }.getOrDefault(emptyList())
+        if (snapshotItems.isEmpty()) return false
+        library = buildVideoLibrary(snapshotItems)
+        selectedGroupKey = ALL_GROUP_KEY
+        renderSidebar()
+        renderSelectedGroup()
+        status.text = "${library.items.size} 个缓存视频 · 快速首屏（后台补全中...）"
+        Log.i(TAG, "Startup to cached snapshot: ${System.currentTimeMillis() - appStartMs}ms")
+        return true
     }
 
     private fun renderMessage(title: String, body: String) {
@@ -444,6 +499,53 @@ class MainActivity : Activity() {
             height = ViewGroup.LayoutParams.WRAP_CONTENT
             setMargins(0, dp(20), 0, 0)
         })
+    }
+
+    private fun appendSeriesSections(count: Int) {
+        if (seriesSections.isEmpty() || renderedSeriesSectionCount >= seriesSections.size) return
+        loadMoreSeriesView?.let { contentRows.removeView(it) }
+        loadMoreSeriesView = null
+
+        val fromIndex = renderedSeriesSectionCount
+        val toIndex = (fromIndex + count).coerceAtMost(seriesSections.size)
+        seriesSections.subList(fromIndex, toIndex).forEach { section ->
+            val shownItems = section.items.take(MAX_SERIES_ROW_ITEMS)
+            val subtitle = buildString {
+                append("${section.items.size} 集 · ${section.items.first().group}")
+                if (shownItems.size < section.items.size) append(" · 显示前 ${shownItems.size} 集")
+            }
+            addVideoSection(
+                title = section.title,
+                subtitle = subtitle,
+                items = shownItems,
+                showWhenEmpty = false,
+            )
+        }
+        renderedSeriesSectionCount = toIndex
+        if (renderedSeriesSectionCount < seriesSections.size) {
+            addLoadMoreSeriesControl()
+        }
+    }
+
+    private fun addLoadMoreSeriesControl() {
+        val remaining = seriesSections.size - renderedSeriesSectionCount
+        val control = TextView(this).apply {
+            text = "加载更多剧集 · 还剩 $remaining 个"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 18f
+            gravity = Gravity.CENTER
+            isFocusable = true
+            isClickable = true
+            background = panelBackground(false)
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+            setOnFocusChangeListener { view, hasFocus -> view.background = panelBackground(hasFocus) }
+            setOnClickListener { appendSeriesSections(SERIES_SECTION_BATCH_SIZE) }
+        }
+        loadMoreSeriesView = control
+        contentRows.addView(control, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { setMargins(0, 0, dp(18), dp(20)) })
     }
 
     private fun addVideoSection(title: String, subtitle: String, items: List<VideoItem>, showWhenEmpty: Boolean) {
@@ -783,22 +885,25 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun readVideoItems(dbFile: File): List<VideoItem> {
+    private fun readVideoItems(dbFile: File, limit: Int? = null): List<VideoItem> {
         val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
         return db.use {
             when {
-                it.hasTable("video_resources") -> readVideoResources(it)
-                it.hasTable("videos") -> readVideos(it)
+                it.hasTable("video_resources") -> readVideoResources(it, limit)
+                it.hasTable("videos") -> readVideos(it, limit)
                 else -> emptyList()
             }
         }
     }
 
-    private fun readVideoResources(db: SQLiteDatabase): List<VideoItem> {
+    private fun readVideoResources(db: SQLiteDatabase, limit: Int?): List<VideoItem> {
+        val columns = sqlSelectColumns(db, "video_resources", VIDEO_RESOURCE_COLUMNS)
+        val limitClause = sqlLimitClause(limit)
         val cursor = db.rawQuery(
             """
-            SELECT *
+            SELECT $columns
             FROM video_resources
+            $limitClause
             """.trimIndent(),
             null
         )
@@ -811,12 +916,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun readVideos(db: SQLiteDatabase): List<VideoItem> {
+    private fun readVideos(db: SQLiteDatabase, limit: Int?): List<VideoItem> {
+        val columns = sqlSelectColumns(db, "videos", VIDEO_COLUMNS)
+        val limitClause = sqlLimitClause(limit)
         val cursor = db.rawQuery(
             """
-            SELECT *
+            SELECT $columns
             FROM videos
             ${if (db.hasColumn("videos", "deleted_at")) "WHERE deleted_at = ''" else ""}
+            $limitClause
             """.trimIndent(),
             null
         )
@@ -828,6 +936,74 @@ class MainActivity : Activity() {
             }
         }
     }
+
+    private fun sqlLimitClause(limit: Int?): String =
+        limit?.takeIf { it > 0 }?.let { "LIMIT $it" }.orEmpty()
+
+    private fun sqlSelectColumns(db: SQLiteDatabase, table: String, candidates: Array<String>): String {
+        val existing = db.columnNames(table)
+        val selected = candidates.filter { it in existing }.distinct()
+        return selected.ifEmpty { listOf("*") }.joinToString(", ") { column ->
+            if (column == "*") column else "\"$column\""
+        }
+    }
+
+    private fun readStartupSnapshot(): List<VideoItem> {
+        val file = startupSnapshotFile()
+        if (!file.isFile || file.length() <= 0L) return emptyList()
+        val values = JSONArray(file.readText())
+        return buildList {
+            for (index in 0 until values.length()) {
+                values.optJSONObject(index)?.toVideoItemSnapshot()?.also(::add)
+            }
+        }
+    }
+
+    private fun writeStartupSnapshot(items: List<VideoItem>) {
+        if (items.isEmpty()) return
+        val file = startupSnapshotFile()
+        file.parentFile?.mkdirs()
+        val temp = File(file.parentFile, file.name + ".tmp")
+        val values = JSONArray()
+        items.take(STARTUP_CACHE_ITEM_LIMIT).forEach { item ->
+            values.put(JSONObject()
+                .put("title", item.title)
+                .put("meta", item.meta)
+                .put("thumbnailUrl", item.thumbnailUrl)
+                .put("remotePath", item.remotePath)
+                .put("group", item.group)
+                .put("groupKey", item.groupKey)
+                .put("series", item.series)
+                .put("episodeSort", item.episodeSort)
+                .put("durationSeconds", item.durationSeconds)
+                .put("subtitleResources", JSONArray(item.subtitleResources)))
+        }
+        temp.writeText(values.toString())
+        if (file.exists()) file.delete()
+        if (!temp.renameTo(file)) Log.w(TAG, "Startup snapshot replace failed")
+    }
+
+    private fun JSONObject.toVideoItemSnapshot(): VideoItem =
+        VideoItem(
+            title = optString("title"),
+            meta = optString("meta"),
+            thumbnailUrl = optString("thumbnailUrl"),
+            remotePath = optString("remotePath"),
+            group = optString("group"),
+            groupKey = optString("groupKey"),
+            series = optString("series"),
+            episodeSort = optInt("episodeSort", Int.MAX_VALUE),
+            durationSeconds = optLong("durationSeconds", 0L),
+            subtitleResources = optJSONArray("subtitleResources")?.let { values ->
+                buildList {
+                    for (index in 0 until values.length()) {
+                        values.optString(index).takeIf { it.isNotBlank() }?.also(::add)
+                    }
+                }
+            }.orEmpty(),
+        )
+
+    private fun startupSnapshotFile(): File = File(cacheDir, "startup_wall_snapshot.json")
 
     private fun android.database.Cursor.toVideoItemFromResource(): VideoItem =
         videoItem(
@@ -950,6 +1126,13 @@ class MainActivity : Activity() {
         }
         return false
     }
+
+    private fun SQLiteDatabase.columnNames(table: String): Set<String> =
+        buildSet {
+            rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+                while (cursor.moveToNext()) add(cursor.stringAt(1))
+            }
+        }
 
     private fun thumbnailResource(primary: String, candidatesJson: String, assetsJson: String): String? {
         val asset = firstAssetResource(assetsJson, setOf("thumbnail", "poster", "cover"))
@@ -1295,6 +1478,11 @@ class MainActivity : Activity() {
         val subtitleResources: List<String>,
     )
 
+    private data class SeriesSection(
+        val title: String,
+        val items: List<VideoItem>,
+    )
+
     private data class PlaybackProgress(
         val positionMs: Long,
         val durationMs: Long,
@@ -1477,7 +1665,49 @@ class MainActivity : Activity() {
         private const val UNCATEGORIZED_SERIES = "未归入剧集"
         private const val DB_CACHE_TTL_MS = 10L * 60 * 1000
         private const val RESUME_THRESHOLD_MS = 30L * 1000
+        private const val INITIAL_SERIES_SECTION_COUNT = 4
+        private const val SERIES_SECTION_BATCH_SIZE = 8
+        private const val MAX_SERIES_ROW_ITEMS = 24
+        private const val STARTUP_CACHE_ITEM_LIMIT = 36
         private const val PREF_DB_CACHE_AT = "db_cache_at_ms"
         private const val PREF_ALIST_TOKEN = "alist_token"
+        private val VIDEO_RESOURCE_COLUMNS = arrayOf(
+            "title",
+            "name",
+            "uploader",
+            "channel_title",
+            "owner",
+            "author",
+            "source_title",
+            "source",
+            "platform",
+            "collection_title",
+            "series_title",
+            "album_title",
+            "playlist_title",
+            "relative_path",
+            "path",
+            "file_path",
+            "remote_path",
+            "alist_path",
+            "source_path",
+            "video_url",
+            "duration",
+            "duration_seconds",
+            "subtitles_json",
+            "subtitle_paths_json",
+            "subtitle_candidates_json",
+            "assets_json",
+            "thumbnail_url",
+            "poster_url",
+            "cover_url",
+            "thumbnail_url_candidates_json",
+            "thumbnail_candidates_json",
+        )
+        private val VIDEO_COLUMNS = VIDEO_RESOURCE_COLUMNS + arrayOf(
+            "download_path",
+            "playable_video_url",
+            "deleted_at",
+        )
     }
 }
