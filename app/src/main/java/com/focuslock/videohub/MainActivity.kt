@@ -1,7 +1,6 @@
 package com.focuslock.videohub
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
@@ -19,8 +18,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
+import android.widget.GridLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -46,24 +44,15 @@ class MainActivity : Activity() {
     private val playbackExecutor = Executors.newSingleThreadExecutor()
     private val resourceExecutor = Executors.newFixedThreadPool(4)
     private lateinit var prefs: SharedPreferences
-    private lateinit var sidebar: LinearLayout
     private lateinit var contentRows: LinearLayout
     private lateinit var rowsScroll: ScrollView
     private lateinit var status: TextView
     private lateinit var sectionTitle: TextView
-    private lateinit var heroPoster: ImageView
-    private lateinit var heroTitle: TextView
-    private lateinit var heroMeta: TextView
-    private lateinit var heroBody: TextView
-    private lateinit var heroAction: TextView
     private var library: VideoLibrary = VideoLibrary(emptyList(), emptyList())
-    private var selectedGroupKey: String = ALL_GROUP_KEY
+    private var currentSeries: SeriesSummary? = null
     private var focusedItem: VideoItem? = null
     private var lastRefreshMs: Long = 0L
     private var appStartMs: Long = 0L
-    private var seriesSections: List<SeriesSection> = emptyList()
-    private var renderedSeriesSectionCount: Int = 0
-    private var loadMoreSeriesView: View? = null
     private val posterTargets = Collections.newSetFromMap(WeakHashMap<ImageView, Boolean>())
     @Volatile private var posterLoadGeneration: Int = 0
 
@@ -90,15 +79,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (library.items.isNotEmpty()) renderSelectedGroup()
+        if (library.items.isNotEmpty()) renderCurrentView()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (selectedGroupKey != ALL_GROUP_KEY) {
-                selectedGroupKey = ALL_GROUP_KEY
-                renderSidebar()
-                renderSelectedGroup()
+            if (currentSeries != null) {
+                currentSeries = null
+                renderSeriesGrid()
                 return true
             }
             moveTaskToBack(false)
@@ -122,38 +110,21 @@ class MainActivity : Activity() {
 
     private fun createHomeView(): View {
         val root = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(getColor(R.color.surface_dark))
-            setPadding(dp(24), dp(22), dp(28), dp(24))
+            setPadding(dp(42), dp(28), dp(42), dp(24))
         }
-
-        val sidebarScroll = ScrollView(this).apply {
-            isFillViewport = true
-            setBackgroundColor(Color.rgb(13, 16, 17))
-        }
-        sidebar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(12))
-        }
-        sidebarScroll.addView(sidebar)
-        root.addView(sidebarScroll, LinearLayout.LayoutParams(dp(230), ViewGroup.LayoutParams.MATCH_PARENT))
-
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), 0, 0, 0)
-        }
-        root.addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        content.addView(header)
+        root.addView(header)
 
         sectionTitle = TextView(this).apply {
-            text = getString(R.string.home_title)
+            text = "剧集"
             setTextColor(getColor(R.color.text_primary))
-            textSize = 30f
+            textSize = 32f
             typeface = Typeface.DEFAULT_BOLD
         }
         header.addView(sectionTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -166,101 +137,20 @@ class MainActivity : Activity() {
         }
         header.addView(status)
 
-        content.addView(createHeroView(), LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(264),
-        ).apply { setMargins(0, dp(18), 0, dp(12)) })
-
         rowsScroll = ScrollView(this).apply {
             isFillViewport = true
-            setOnScrollChangeListener { scrollView, _, _, _, _ ->
-                if (seriesSections.isNotEmpty() &&
-                    renderedSeriesSectionCount < seriesSections.size &&
-                    !scrollView.canScrollVertically(1)
-                ) {
-                    appendSeriesSections(SERIES_SECTION_BATCH_SIZE)
-                }
-            }
         }
         contentRows = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(4), 0, dp(8))
+            setPadding(0, dp(18), 0, dp(8))
         }
         rowsScroll.addView(contentRows)
-        content.addView(rowsScroll, LinearLayout.LayoutParams(
+        root.addView(rowsScroll, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             0,
             1f
         ))
         return root
-    }
-
-    private fun createHeroView(): View {
-        val hero = FrameLayout(this).apply {
-            background = heroBackground()
-            clipToOutline = true
-        }
-        heroPoster = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            alpha = 0.78f
-            setBackgroundColor(Color.rgb(31, 36, 38))
-        }
-        hero.addView(heroPoster, FrameLayout.LayoutParams(dp(260), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
-
-        hero.addView(View(this).apply {
-            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(
-                Color.rgb(20, 26, 27),
-                Color.argb(232, 20, 26, 27),
-                Color.argb(70, 20, 26, 27),
-            ))
-        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-
-        val copy = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(30), dp(20), dp(292), dp(22))
-        }
-        heroTitle = TextView(this).apply {
-            text = "VideoHub"
-            setTextColor(getColor(R.color.text_primary))
-            textSize = 30f
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 2
-        }
-        heroMeta = TextView(this).apply {
-            text = "FocusLock 视频墙"
-            setTextColor(getColor(R.color.accent_green))
-            textSize = 15f
-            maxLines = 1
-            setPadding(0, dp(9), 0, 0)
-        }
-        heroBody = TextView(this).apply {
-            text = "选择一部影片后，这里会显示播放进度、字幕和剧集信息。"
-            setTextColor(getColor(R.color.text_secondary))
-            textSize = 16f
-            maxLines = 2
-            setPadding(0, dp(12), 0, 0)
-        }
-        heroAction = TextView(this).apply {
-            text = "OK 查看详情 · 播放键直接播放 · 长按 OK 快捷操作"
-            setTextColor(getColor(R.color.text_primary))
-            textSize = 14f
-            maxLines = 2
-            background = pillBackground(getColor(R.color.accent_green), Color.rgb(24, 42, 39))
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-        }
-        copy.addView(heroTitle)
-        copy.addView(heroMeta)
-        copy.addView(heroBody)
-        copy.addView(heroAction, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { setMargins(0, dp(18), 0, 0) })
-        hero.addView(copy, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-        ))
-        return hero
     }
 
     private fun loadVideoWall() {
@@ -288,13 +178,12 @@ class MainActivity : Activity() {
                     mainHandler.post {
                         cached.onSuccess { loadedLibrary ->
                             library = loadedLibrary
-                            selectedGroupKey = ALL_GROUP_KEY
-                            renderSidebar()
-                            renderSelectedGroup()
+                            currentSeries = null
+                            renderSeriesGrid()
                             status.text = if (loadedLibrary.items.isEmpty()) {
                                 "没有视频资源"
                             } else {
-                                "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组" +
+                                "${loadedLibrary.series.size} 个剧集 · ${loadedLibrary.items.size} 个视频" +
                                     " · 启动 ${(System.currentTimeMillis() - appStartMs) / 1000.0}s" +
                                     if (cacheFresh) "" else "（后台刷新中...）"
                             }
@@ -307,10 +196,9 @@ class MainActivity : Activity() {
                     mainHandler.post {
                         fullCached.onSuccess { loadedLibrary ->
                             library = loadedLibrary
-                            selectedGroupKey = ALL_GROUP_KEY
-                            renderSidebar()
-                            renderSelectedGroup()
-                            status.text = "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组"
+                            currentSeries = null
+                            renderSeriesGrid()
+                            status.text = "${loadedLibrary.series.size} 个剧集 · ${loadedLibrary.items.size} 个视频"
                             Log.i(TAG, "Full cached wall ready: ${System.currentTimeMillis() - appStartMs}ms")
                         }.onFailure { error ->
                             Log.w(TAG, "Full cached wall load failed, keeping startup wall", error)
@@ -343,13 +231,12 @@ class MainActivity : Activity() {
         mainHandler.post {
             result.onSuccess { loadedLibrary ->
                 library = loadedLibrary
-                selectedGroupKey = ALL_GROUP_KEY
-                renderSidebar()
-                renderSelectedGroup()
+                currentSeries = null
+                renderSeriesGrid()
                 status.text = if (loadedLibrary.items.isEmpty()) {
                     "没有视频资源"
                 } else {
-                    "${loadedLibrary.items.size} 个视频资源 · ${loadedLibrary.groups.size - 1} 个分组" +
+                    "${loadedLibrary.series.size} 个剧集 · ${loadedLibrary.items.size} 个视频" +
                         " · 启动 ${(System.currentTimeMillis() - appStartMs) / 1000.0}s"
                 }
                 Log.i(TAG, "Startup to fresh wall: ${System.currentTimeMillis() - appStartMs}ms")
@@ -357,122 +244,62 @@ class MainActivity : Activity() {
                 if (!background) {
                     Log.e(TAG, "Failed to load video wall", error)
                     status.text = "AList 连接失败"
-                    renderSidebar(emptyList())
                     renderMessage("无法加载视频墙", error.message.orEmpty())
                 } else if (library.items.isEmpty()) {
                     Log.e(TAG, "Background refresh failed and no cache", error)
                     status.text = "AList 连接失败"
-                    renderSidebar(emptyList())
                     renderMessage("无法加载视频墙", error.message.orEmpty())
                 } else {
                     Log.w(TAG, "Background refresh failed, keeping cached wall", error)
-                    status.text = "${library.items.size} 个视频资源 · ${library.groups.size - 1} 个分组（刷新失败，使用缓存）"
+                    status.text = "${library.series.size} 个剧集 · ${library.items.size} 个视频（刷新失败，使用缓存）"
                 }
             }
         }
     }
 
-    private fun renderSidebar(groups: List<VideoGroup> = library.groups) {
-        sidebar.removeAllViews()
-        sidebar.addView(TextView(this).apply {
-            text = "FocusLock"
-            setTextColor(getColor(R.color.text_primary))
-            textSize = 24f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(8), dp(6), dp(8), dp(16))
-        })
-        groups.forEach { group -> sidebar.addView(groupMenuItem(group)) }
-    }
-
-    private fun groupMenuItem(group: VideoGroup): View =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            isFocusable = true
-            isClickable = true
-            background = menuBackground(group.key == selectedGroupKey, false)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            setOnFocusChangeListener { view, hasFocus ->
-                view.background = menuBackground(group.key == selectedGroupKey, hasFocus)
-            }
-            setOnClickListener {
-                selectedGroupKey = group.key
-                renderSidebar()
-                renderSelectedGroup()
-            }
-            addView(TextView(context).apply {
-                text = group.title
-                setTextColor(getColor(R.color.text_primary))
-                textSize = 17f
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 2
-            })
-            addView(TextView(context).apply {
-                text = "${group.seriesCount} 个剧集 · ${group.videoCount} 个视频"
-                setTextColor(getColor(R.color.text_secondary))
-                textSize = 12f
-                maxLines = 1
-                setPadding(0, dp(4), 0, 0)
-            })
-        }.also { item ->
-            item.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, 0, dp(8)) }
+    private fun renderCurrentView() {
+        val selected = currentSeries?.let { series ->
+            library.series.firstOrNull { it.key == series.key }
         }
-
-    private fun renderSelectedGroup() {
-        val group = library.groups.firstOrNull { it.key == selectedGroupKey } ?: library.groups.firstOrNull()
-        val items = if (group == null || group.key == ALL_GROUP_KEY) library.items else library.items.filter { it.groupKey == group.key }
-        sectionTitle.text = group?.title ?: getString(R.string.home_title)
-        renderVideoWall(items)
+        if (selected == null) {
+            currentSeries = null
+            renderSeriesGrid()
+        } else {
+            currentSeries = selected
+            renderEpisodeGrid(selected)
+        }
     }
 
-    private fun renderVideoWall(items: List<VideoItem>) {
+    private fun renderSeriesGrid() {
         releasePosterBitmaps()
         contentRows.removeAllViews()
         focusedItem = null
-        seriesSections = emptyList()
-        renderedSeriesSectionCount = 0
-        loadMoreSeriesView = null
-        if (items.isEmpty()) {
-            renderMessage("没有视频资源", "当前分组下没有可显示的视频。")
+        sectionTitle.text = "剧集"
+        status.text = "${library.series.size} 个剧集 · ${library.items.size} 个视频"
+        rowsScroll.post { rowsScroll.scrollTo(0, 0) }
+        if (library.series.isEmpty()) {
+            renderMessage("没有视频资源", "当前缓存中没有可显示的视频。")
             return
         }
 
-        val sortedItems = items.sortedWith(compareBy<VideoItem> { it.group }.thenBy { it.series }.thenBy { it.episodeSort }.thenBy { it.title })
-        updateHero(sortedItems.first())
-
-        val continueItems = sortedItems
-            .map { it to progressFor(it) }
-            .filter { (_, progress) -> progress.positionMs >= RESUME_THRESHOLD_MS && !progress.isNearlyComplete }
-            .sortedByDescending { (_, progress) -> progress.updatedAtMs }
-            .map { (item, _) -> item }
-        addVideoSection("继续观看", "从上次停下的位置恢复", continueItems.take(12), showWhenEmpty = false)
-
-        addVideoSection("最近同步", "FocusLock AList 当前可播放内容", sortedItems.take(16), showWhenEmpty = true)
-
-        val subtitleItems = sortedItems.filter { it.subtitleResources.isNotEmpty() }
-        addVideoSection("带字幕", "已发现外挂字幕资源", subtitleItems.take(16), showWhenEmpty = false)
-
-        seriesSections = sortedItems.groupBy { it.series }
-            .toSortedMap(compareBy<String> { it == UNCATEGORIZED_SERIES }.thenBy { it })
-            .map { (series, seriesItems) ->
-                SeriesSection(
-                    title = series,
-                    items = seriesItems.sortedWith(compareBy<VideoItem> { it.episodeSort }.thenBy { it.title }),
-                )
+        val grid = posterGrid()
+        var firstCard: View? = null
+        library.series.forEach { series ->
+            val card = seriesCard(series)
+            if (firstCard == null) firstCard = card
+            grid.addView(card)
         }
-        appendSeriesSections(INITIAL_SERIES_SECTION_COUNT)
+        contentRows.addView(grid)
+        firstCard?.post { firstCard?.requestFocus() }
     }
 
     private fun renderStartupSnapshot(): Boolean {
         val snapshotItems = runCatching { readStartupSnapshot() }.getOrDefault(emptyList())
         if (snapshotItems.isEmpty()) return false
         library = buildVideoLibrary(snapshotItems)
-        selectedGroupKey = ALL_GROUP_KEY
-        renderSidebar()
-        renderSelectedGroup()
-        status.text = "${library.items.size} 个缓存视频 · 快速首屏（后台补全中...）"
+        currentSeries = null
+        renderSeriesGrid()
+        status.text = "${library.series.size} 个缓存剧集 · 快速首屏（后台补全中...）"
         Log.i(TAG, "Startup to cached snapshot: ${System.currentTimeMillis() - appStartMs}ms")
         return true
     }
@@ -501,107 +328,84 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun appendSeriesSections(count: Int) {
-        if (seriesSections.isEmpty() || renderedSeriesSectionCount >= seriesSections.size) return
-        loadMoreSeriesView?.let { contentRows.removeView(it) }
-        loadMoreSeriesView = null
+    private fun renderEpisodeGrid(series: SeriesSummary) {
+        releasePosterBitmaps()
+        contentRows.removeAllViews()
+        focusedItem = null
+        sectionTitle.text = series.title
+        status.text = "${series.items.size} 个视频 · 返回键回到剧集"
+        rowsScroll.post { rowsScroll.scrollTo(0, 0) }
 
-        val fromIndex = renderedSeriesSectionCount
-        val toIndex = (fromIndex + count).coerceAtMost(seriesSections.size)
-        seriesSections.subList(fromIndex, toIndex).forEach { section ->
-            val shownItems = section.items.take(MAX_SERIES_ROW_ITEMS)
-            val subtitle = buildString {
-                append("${section.items.size} 集 · ${section.items.first().group}")
-                if (shownItems.size < section.items.size) append(" · 显示前 ${shownItems.size} 集")
-            }
-            addVideoSection(
-                title = section.title,
-                subtitle = subtitle,
-                items = shownItems,
-                showWhenEmpty = false,
-            )
+        val grid = posterGrid()
+        var firstCard: View? = null
+        series.items.forEach { item ->
+            val card = videoCard(item)
+            if (firstCard == null) firstCard = card
+            grid.addView(card)
         }
-        renderedSeriesSectionCount = toIndex
-        if (renderedSeriesSectionCount < seriesSections.size) {
-            addLoadMoreSeriesControl()
-        }
+        contentRows.addView(grid)
+        firstCard?.post { firstCard?.requestFocus() }
     }
 
-    private fun addLoadMoreSeriesControl() {
-        val remaining = seriesSections.size - renderedSeriesSectionCount
-        val control = TextView(this).apply {
-            text = "加载更多剧集 · 还剩 $remaining 个"
-            setTextColor(getColor(R.color.text_primary))
-            textSize = 18f
-            gravity = Gravity.CENTER
+    private fun posterGrid(): GridLayout =
+        GridLayout(this).apply {
+            columnCount = POSTER_GRID_COLUMNS
+            rowCount = GridLayout.UNDEFINED
+            clipToPadding = false
+        }
+
+    private fun seriesCard(series: SeriesSummary): View {
+        val poster = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(Color.rgb(38, 43, 45))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(156)
+            )
+        }
+        loadPoster(series.posterUrl, poster, dp(248), dp(156))
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             isFocusable = true
             isClickable = true
             background = panelBackground(false)
-            setPadding(dp(20), dp(16), dp(20), dp(16))
-            setOnFocusChangeListener { view, hasFocus -> view.background = panelBackground(hasFocus) }
-            setOnClickListener { appendSeriesSections(SERIES_SECTION_BATCH_SIZE) }
-        }
-        loadMoreSeriesView = control
-        contentRows.addView(control, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { setMargins(0, 0, dp(18), dp(20)) })
-    }
-
-    private fun addVideoSection(title: String, subtitle: String, items: List<VideoItem>, showWhenEmpty: Boolean) {
-        if (items.isEmpty() && !showWhenEmpty) return
-        val section = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        section.addView(sectionHeader(title, if (items.isEmpty()) "暂无内容" else subtitle))
-        if (items.isEmpty()) {
-            section.addView(emptyRow("当前没有可显示的视频。"))
-        } else {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(3), dp(18), dp(8))
+            setPadding(dp(10))
+            setOnFocusChangeListener { view, hasFocus ->
+                view.background = panelBackground(hasFocus)
+                view.scaleX = if (hasFocus) 1.035f else 1f
+                view.scaleY = if (hasFocus) 1.035f else 1f
+                if (hasFocus) status.text = "${series.items.size} 个视频 · OK 打开"
             }
-            items.forEach { item -> row.addView(videoCard(item)) }
-            section.addView(HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                clipToPadding = false
-                addView(row)
-            })
-        }
-        contentRows.addView(section, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { setMargins(0, 0, 0, dp(12)) })
-    }
+            setOnClickListener {
+                currentSeries = series
+                renderEpisodeGrid(series)
+            }
 
-    private fun sectionHeader(title: String, subtitle: String): View =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), dp(18), dp(8))
+            addView(poster)
             addView(TextView(context).apply {
-                text = title
+                text = series.title
                 setTextColor(getColor(R.color.text_primary))
-                textSize = 22f
+                textSize = 18f
                 typeface = Typeface.DEFAULT_BOLD
-                maxLines = 1
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(TextView(context).apply {
-                text = subtitle
-                setTextColor(getColor(R.color.text_secondary))
-                textSize = 14f
-                gravity = Gravity.END
+                maxLines = 2
+                setPadding(0, dp(11), 0, 0)
             })
+            addView(TextView(context).apply {
+                text = "${series.items.size} 个视频 · ${series.group}"
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 13f
+                maxLines = 1
+                setPadding(0, dp(6), 0, 0)
+            })
+        }.also { card ->
+            card.layoutParams = GridLayout.LayoutParams().apply {
+                width = dp(268)
+                height = dp(260)
+                setMargins(0, 0, dp(18), dp(20))
+            }
         }
-
-    private fun emptyRow(message: String): View =
-        TextView(this).apply {
-            text = message
-            setTextColor(getColor(R.color.text_secondary))
-            textSize = 15f
-            background = panelBackground(false)
-            setPadding(dp(18), dp(14), dp(18), dp(14))
-        }
+    }
 
     private fun videoCard(item: VideoItem): View {
         val poster = ImageView(this).apply {
@@ -624,14 +428,13 @@ class MainActivity : Activity() {
                 view.background = panelBackground(hasFocus)
                 view.scaleX = if (hasFocus) 1.04f else 1f
                 view.scaleY = if (hasFocus) 1.04f else 1f
-                if (hasFocus) updateHero(item)
+                if (hasFocus) {
+                    focusedItem = item
+                    status.text = "OK 播放 · ${cardMeta(item)}"
+                }
             }
             setOnClickListener {
-                showDetails(item)
-            }
-            setOnLongClickListener {
-                showQuickActions(item)
-                true
+                startPlayback(item)
             }
             setOnKeyListener { _, keyCode, event ->
                 if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
@@ -663,33 +466,12 @@ class MainActivity : Activity() {
                 setPadding(0, dp(6), 0, 0)
             })
         }.also { card ->
-            card.layoutParams = LinearLayout.LayoutParams(dp(252), dp(238)).apply {
+            card.layoutParams = GridLayout.LayoutParams().apply {
+                width = dp(252)
+                height = dp(238)
                 setMargins(0, 0, dp(18), dp(20))
             }
         }
-    }
-
-    private fun updateHero(item: VideoItem) {
-        focusedItem = item
-        heroTitle.text = item.title
-        heroMeta.text = listOf(item.series, item.group, item.meta).filter { it.isNotBlank() }.distinct().joinToString(" · ")
-        val progress = progressFor(item)
-        heroBody.text = buildList {
-            if (progress.positionMs >= RESUME_THRESHOLD_MS && !progress.isNearlyComplete) {
-                add("已看到 ${formatDuration(progress.positionMs / 1000)}")
-            }
-            if (item.subtitleResources.isNotEmpty()) add("${item.subtitleResources.size} 条字幕")
-            if (item.durationSeconds > 0L) add("总时长 ${formatDuration(item.durationSeconds)}")
-            add("来源 ${item.group}")
-        }.joinToString(" · ")
-        heroAction.text = if (progress.positionMs >= RESUME_THRESHOLD_MS && !progress.isNearlyComplete) {
-            "OK 查看详情 · 播放键继续播放 · 长按 OK 快捷操作"
-        } else {
-            "OK 查看详情 · 播放键直接播放 · 长按 OK 快捷操作"
-        }
-        heroPoster.setImageDrawable(null)
-        heroPoster.setBackgroundColor(Color.rgb(31, 36, 38))
-        loadPoster(item.thumbnailUrl, heroPoster, dp(260), dp(300))
     }
 
     private fun cardMeta(item: VideoItem): String {
@@ -702,134 +484,6 @@ class MainActivity : Activity() {
         }.distinct().joinToString(" · ").ifBlank { item.series }
     }
 
-    private fun showDetails(item: VideoItem) {
-        val progress = progressFor(item)
-        val dialogContent = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), dp(22), dp(28), dp(24))
-            background = panelBackground(false)
-            addView(TextView(context).apply {
-                text = item.title
-                setTextColor(getColor(R.color.text_primary))
-                textSize = 26f
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 2
-            })
-            addView(TextView(context).apply {
-                text = listOf(item.series, item.group, item.meta).filter { it.isNotBlank() }.distinct().joinToString(" · ")
-                setTextColor(getColor(R.color.text_secondary))
-                textSize = 15f
-                setPadding(0, dp(10), 0, dp(12))
-                maxLines = 2
-            })
-            addView(TextView(context).apply {
-                text = if (progress.positionMs >= RESUME_THRESHOLD_MS && !progress.isNearlyComplete) {
-                    "可从 ${formatDuration(progress.positionMs / 1000)} 继续播放。${subtitleSummary(item)}"
-                } else {
-                    subtitleSummary(item)
-                }
-                setTextColor(getColor(R.color.text_primary))
-                textSize = 16f
-                setPadding(0, 0, 0, dp(18))
-            })
-        }
-
-        val dialog = AlertDialog.Builder(this).setView(dialogContent).create()
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        actions.addView(actionButton(if (progress.positionMs >= RESUME_THRESHOLD_MS && !progress.isNearlyComplete) "继续播放" else "播放") {
-            dialog.dismiss()
-            startPlayback(item)
-        })
-        actions.addView(actionButton("从头播放") {
-            dialog.dismiss()
-            startPlayback(item, fromBeginning = true)
-        })
-        actions.addView(actionButton(if (progress.isNearlyComplete) "清除已看" else "标记已看") {
-            if (progress.isNearlyComplete) clearProgress(item) else markWatched(item)
-            dialog.dismiss()
-            renderSelectedGroup()
-        })
-        dialogContent.addView(actions)
-
-        val siblings = library.items
-            .filter { it.series == item.series && it.groupKey == item.groupKey }
-            .sortedWith(compareBy<VideoItem> { it.episodeSort }.thenBy { it.title })
-        if (siblings.size > 1) {
-            dialogContent.addView(TextView(this).apply {
-                text = "剧集"
-                setTextColor(getColor(R.color.text_primary))
-                textSize = 18f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, dp(22), 0, dp(8))
-            })
-            val episodeRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                siblings.take(20).forEach { episode ->
-                    addView(actionButton(episode.shortEpisodeTitle()) {
-                        dialog.dismiss()
-                        showDetails(episode)
-                    })
-                }
-            }
-            dialogContent.addView(HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(episodeRow)
-            })
-        }
-        dialog.setOnShowListener {
-            dialog.window?.setLayout(dp(1040), ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        dialog.show()
-    }
-
-    private fun showQuickActions(item: VideoItem) {
-        val progress = progressFor(item)
-        val labels = arrayOf(
-            if (progress.positionMs >= RESUME_THRESHOLD_MS && !progress.isNearlyComplete) "继续播放" else "播放",
-            "从头播放",
-            if (progress.isNearlyComplete) "清除已看" else "标记已看",
-            subtitleSummary(item),
-        )
-        AlertDialog.Builder(this)
-            .setTitle(item.title)
-            .setItems(labels) { dialog, which ->
-                when (which) {
-                    0 -> startPlayback(item)
-                    1 -> startPlayback(item, fromBeginning = true)
-                    2 -> {
-                        if (progress.isNearlyComplete) clearProgress(item) else markWatched(item)
-                        renderSelectedGroup()
-                    }
-                }
-                dialog.dismiss()
-            }
-            .show()
-    }
-
-    private fun actionButton(label: String, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            text = label
-            setTextColor(getColor(R.color.text_primary))
-            textSize = 15f
-            gravity = Gravity.CENTER
-            isFocusable = true
-            isClickable = true
-            minWidth = dp(132)
-            background = panelBackground(false)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            setOnFocusChangeListener { view, hasFocus -> view.background = panelBackground(hasFocus) }
-            setOnClickListener { onClick() }
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { setMargins(0, 0, dp(12), 0) }
-        }
-
-    private fun subtitleSummary(item: VideoItem): String =
-        if (item.subtitleResources.isEmpty()) "未发现外挂字幕" else "${item.subtitleResources.size} 条外挂字幕可用"
 
     private fun startPlayback(item: VideoItem, fromBeginning: Boolean = false) {
         if (item.remotePath.isBlank()) {
@@ -848,7 +502,7 @@ class MainActivity : Activity() {
             }
             mainHandler.post {
                 result.onSuccess { launch ->
-                    status.text = "${library.items.size} 个视频资源 · ${library.groups.size - 1} 个分组"
+                    status.text = "${library.series.size} 个剧集 · ${library.items.size} 个视频"
                     releasePosterBitmaps()
                     startActivity(
                         Intent(this, PlayerActivity::class.java)
@@ -1095,21 +749,22 @@ class MainActivity : Activity() {
                 .thenBy { it.episodeSort }
                 .thenBy { it.title }
         )
-        val groups = buildList {
-            add(VideoGroup(ALL_GROUP_KEY, "全部视频", sortedItems.map { it.series }.distinct().size, sortedItems.size))
-            sortedItems.groupBy { it.groupKey }
-                .map { (_, groupItems) ->
-                    VideoGroup(
-                        key = groupItems.first().groupKey,
-                        title = groupItems.first().group,
-                        seriesCount = groupItems.map { it.series }.distinct().size,
-                        videoCount = groupItems.size,
-                    )
-                }
-                .sortedBy { it.title }
-                .forEach(::add)
-        }
-        return VideoLibrary(sortedItems, groups)
+        val series = sortedItems
+            .groupBy { it.seriesKey() }
+            .map { (key, seriesItems) ->
+                val orderedItems = seriesItems.sortedWith(
+                    compareBy<VideoItem> { it.episodeSort }.thenBy { it.title }
+                )
+                SeriesSummary(
+                    key = key,
+                    title = orderedItems.first().series,
+                    group = orderedItems.first().group,
+                    posterUrl = orderedItems.firstOrNull { it.thumbnailUrl.isNotBlank() }?.thumbnailUrl.orEmpty(),
+                    items = orderedItems,
+                )
+            }
+            .sortedWith(compareBy<SeriesSummary> { it.title == UNCATEGORIZED_SERIES }.thenBy { it.group }.thenBy { it.title })
+        return VideoLibrary(sortedItems, series)
     }
 
     private fun SQLiteDatabase.hasTable(name: String): Boolean {
@@ -1247,7 +902,6 @@ class MainActivity : Activity() {
 
     private fun releasePosterBitmaps() {
         posterLoadGeneration++
-        if (::heroPoster.isInitialized) heroPoster.setImageDrawable(null)
         posterTargets.forEach { it.setImageDrawable(null) }
         posterTargets.clear()
     }
@@ -1330,9 +984,6 @@ class MainActivity : Activity() {
     private fun String.displayName(): String =
         substringBefore('?').substringBefore('#').substringAfterLast('/').ifBlank { "字幕" }
 
-    private fun String.hasJsonItems(): Boolean =
-        runCatching { JSONArray(this).length() > 0 }.getOrDefault(false)
-
     private fun progressFor(item: VideoItem): PlaybackProgress {
         val key = progressKey(item.remotePath)
         val positionMs = prefs.getLong("${key}_position", 0L)
@@ -1343,69 +994,13 @@ class MainActivity : Activity() {
         return PlaybackProgress(positionMs, durationMs, updatedAtMs, nearlyComplete)
     }
 
-    private fun markWatched(item: VideoItem) {
-        val key = progressKey(item.remotePath)
-        val durationMs = (item.durationSeconds * 1000L).coerceAtLeast(1L)
-        prefs.edit()
-            .putLong("${key}_position", durationMs)
-            .putLong("${key}_duration", durationMs)
-            .putLong("${key}_updated", System.currentTimeMillis())
-            .putBoolean("${key}_watched", true)
-            .apply()
-    }
-
-    private fun clearProgress(item: VideoItem) {
-        val key = progressKey(item.remotePath)
-        prefs.edit()
-            .remove("${key}_position")
-            .remove("${key}_duration")
-            .remove("${key}_updated")
-            .remove("${key}_watched")
-            .apply()
-    }
-
     private fun progressKey(remotePath: String): String = "playback_${remotePath.sha256()}"
-
-    private fun VideoItem.shortEpisodeTitle(): String =
-        Regex("""(?i)(?:第\s*)?(\d{1,4})\s*(?:集|话|期|ep|episode)?""")
-            .find(title)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.let { "第 $it 集" }
-            ?: title.take(10)
-
-    private fun heroBackground(): GradientDrawable =
-        GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(
-            Color.rgb(19, 25, 27),
-            Color.rgb(24, 37, 36),
-        )).apply {
-            cornerRadius = dp(8).toFloat()
-            setStroke(dp(1), Color.rgb(45, 56, 58))
-        }
 
     private fun panelBackground(focused: Boolean): GradientDrawable =
         GradientDrawable().apply {
             cornerRadius = dp(8).toFloat()
             setColor(getColor(if (focused) R.color.surface_panel_focused else R.color.surface_panel))
             if (focused) setStroke(dp(2), getColor(R.color.accent_green))
-        }
-
-    private fun pillBackground(stroke: Int, fill: Int): GradientDrawable =
-        GradientDrawable().apply {
-            cornerRadius = dp(8).toFloat()
-            setColor(fill)
-            setStroke(dp(1), stroke)
-        }
-
-    private fun menuBackground(selected: Boolean, focused: Boolean): GradientDrawable =
-        GradientDrawable().apply {
-            cornerRadius = dp(8).toFloat()
-            setColor(when {
-                selected -> Color.rgb(38, 57, 55)
-                focused -> getColor(R.color.surface_panel_focused)
-                else -> Color.TRANSPARENT
-            })
-            if (selected || focused) setStroke(dp(2), getColor(R.color.accent_green))
         }
 
     private fun formatDuration(seconds: Long): String {
@@ -1443,6 +1038,8 @@ class MainActivity : Activity() {
     private fun String.groupKey(): String =
         lowercase().replace(Regex("\\s+"), " ").trim()
 
+    private fun VideoItem.seriesKey(): String = "${groupKey}::${series.groupKey()}"
+
     private fun episodeSortKey(title: String): Int =
         Regex("""(?i)(?:第\s*)?(\d{1,4})\s*(?:集|话|期|ep|episode)?""")
             .find(title)
@@ -1455,14 +1052,15 @@ class MainActivity : Activity() {
 
     private data class VideoLibrary(
         val items: List<VideoItem>,
-        val groups: List<VideoGroup>,
+        val series: List<SeriesSummary>,
     )
 
-    private data class VideoGroup(
+    private data class SeriesSummary(
         val key: String,
         val title: String,
-        val seriesCount: Int,
-        val videoCount: Int,
+        val group: String,
+        val posterUrl: String,
+        val items: List<VideoItem>,
     )
 
     private data class VideoItem(
@@ -1476,11 +1074,6 @@ class MainActivity : Activity() {
         val episodeSort: Int,
         val durationSeconds: Long,
         val subtitleResources: List<String>,
-    )
-
-    private data class SeriesSection(
-        val title: String,
-        val items: List<VideoItem>,
     )
 
     private data class PlaybackProgress(
@@ -1661,13 +1254,10 @@ class MainActivity : Activity() {
 
     companion object {
         private const val TAG = "VideoHub"
-        private const val ALL_GROUP_KEY = "__all__"
         private const val UNCATEGORIZED_SERIES = "未归入剧集"
         private const val DB_CACHE_TTL_MS = 10L * 60 * 1000
         private const val RESUME_THRESHOLD_MS = 30L * 1000
-        private const val INITIAL_SERIES_SECTION_COUNT = 4
-        private const val SERIES_SECTION_BATCH_SIZE = 8
-        private const val MAX_SERIES_ROW_ITEMS = 24
+        private const val POSTER_GRID_COLUMNS = 6
         private const val STARTUP_CACHE_ITEM_LIMIT = 36
         private const val PREF_DB_CACHE_AT = "db_cache_at_ms"
         private const val PREF_ALIST_TOKEN = "alist_token"
