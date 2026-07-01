@@ -139,7 +139,7 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(getColor(R.color.surface_dark))
-            setPadding(dp(42), dp(28), dp(42), dp(24))
+            setPadding(dp(28), dp(18), dp(28), dp(18))
             clipChildren = false
             clipToPadding = false
         }
@@ -147,13 +147,13 @@ class MainActivity : Activity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(4), 0, dp(4))
             clipChildren = false
             clipToPadding = false
         }
         root.addView(header, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(88),
+            dp(68),
         ))
 
         tabsRow = LinearLayout(this).apply {
@@ -166,11 +166,11 @@ class MainActivity : Activity() {
         ContentTab.values().forEachIndexed { index, tab ->
             tabsRow.addView(tabView(tab), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(64),
+                dp(52),
             ).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                leftMargin = if (index == 0) dp(18) else 0
-                rightMargin = dp(24)
+                leftMargin = if (index == 0) dp(10) else 0
+                rightMargin = dp(18)
             })
         }
 
@@ -200,7 +200,7 @@ class MainActivity : Activity() {
         }.apply {
             clipToPadding = false
             clipChildren = false
-            setPadding(dp(70), dp(40), dp(70), dp(40))
+            setPadding(dp(44), dp(28), dp(44), dp(30))
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             isFocusable = false
             itemAnimator = null
@@ -264,7 +264,7 @@ class MainActivity : Activity() {
             isClickable = true
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(26), dp(8), dp(26), dp(8))
+            setPadding(dp(22), dp(6), dp(22), dp(6))
             setOnClickListener {
                 switchToTab(tab, requestContentFocus = false)
             }
@@ -612,10 +612,22 @@ class MainActivity : Activity() {
     }
 
     private fun archiveSeries(): List<SeriesSummary> =
-        library.series.filter { it.sourceKind == SOURCE_ARCHIVE_115 }
+        library.series
+            .filter { it.sourceKind == SOURCE_ARCHIVE_115 }
+            .sortedWith { left, right ->
+                compareNaturalText(left.title, right.title)
+                    .takeIf { it != 0 }
+                    ?: left.key.compareTo(right.key)
+            }
 
     private fun youtubeSeries(): List<SeriesSummary> =
-        library.series.filter { it.sourceKind == SOURCE_YOUTUBE }
+        library.series
+            .filter { it.sourceKind == SOURCE_YOUTUBE }
+            .sortedWith(
+                compareByDescending<SeriesSummary> { it.sortKey }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title.trim() }
+                    .thenBy { it.key }
+            )
 
     private fun renderRecentGrid(requestContentFocus: Boolean = true) {
         messagePanel.visibility = View.GONE
@@ -806,7 +818,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply {
-                setMargins(dp(22), dp(18), dp(22), dp(30))
+                setMargins(dp(14), dp(12), dp(14), dp(22))
             }
         }
         val poster = ImageView(this).apply {
@@ -1708,14 +1720,46 @@ class MainActivity : Activity() {
             .thenBy { it.id.ifBlank { it.remotePath } }
 
     private fun archiveCollectionItemsComparator(): Comparator<VideoItem> =
-        compareBy<VideoItem, String>(String.CASE_INSENSITIVE_ORDER) { it.title.trim() }
-            .thenBy { it.episodeSort }
-            .thenBy { it.id.ifBlank { it.remotePath } }
+        Comparator { left, right ->
+            compareNaturalText(left.title, right.title)
+                .takeIf { it != 0 }
+                ?: left.episodeSort.compareTo(right.episodeSort).takeIf { it != 0 }
+                ?: left.id.ifBlank { left.remotePath }.compareTo(right.id.ifBlank { right.remotePath })
+        }
 
     private fun youtubeCollectionItemsComparator(): Comparator<VideoItem> =
         compareByDescending<VideoItem> { it.publishedSortKey() }
             .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title.trim() }
             .thenBy { it.id.ifBlank { it.remotePath } }
+
+    private fun compareNaturalText(left: String, right: String): Int {
+        val a = left.trim().lowercase(Locale.ROOT)
+        val b = right.trim().lowercase(Locale.ROOT)
+        var i = 0
+        var j = 0
+        while (i < a.length && j < b.length) {
+            val ca = a[i]
+            val cb = b[j]
+            if (ca.isDigit() && cb.isDigit()) {
+                val aStart = i
+                val bStart = j
+                while (i < a.length && a[i].isDigit()) i++
+                while (j < b.length && b[j].isDigit()) j++
+                val aRaw = a.substring(aStart, i)
+                val bRaw = b.substring(bStart, j)
+                val aNumber = aRaw.trimStart('0').ifEmpty { "0" }
+                val bNumber = bRaw.trimStart('0').ifEmpty { "0" }
+                aNumber.length.compareTo(bNumber.length).takeIf { it != 0 }?.let { return it }
+                aNumber.compareTo(bNumber).takeIf { it != 0 }?.let { return it }
+                aRaw.length.compareTo(bRaw.length).takeIf { it != 0 }?.let { return it }
+            } else {
+                ca.compareTo(cb).takeIf { it != 0 }?.let { return it }
+                i++
+                j++
+            }
+        }
+        return a.length.compareTo(b.length)
+    }
 
     private fun VideoItem.isArchiveVideo(): Boolean {
         if (sourceKind.trim() == VIDEO_SCOPE_KIND_ARCHIVE_115 || sourceKind.trim() == "other_video") return true

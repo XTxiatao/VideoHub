@@ -388,7 +388,7 @@ class PlayerActivity : Activity() {
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(44), dp(0), dp(44), dp(30))
+            setPadding(dp(38), dp(0), dp(38), dp(16))
             val progressRow = LinearLayout(this@PlayerActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -420,7 +420,7 @@ class PlayerActivity : Activity() {
             setProgressBarTint(false)
             progressRow.addView(
                 progressBar,
-                LinearLayout.LayoutParams(0, dp(42), 1f),
+                LinearLayout.LayoutParams(0, dp(34), 1f),
             )
             timeText = TextView(this@PlayerActivity).apply {
                 setTextColor(Color.WHITE)
@@ -432,9 +432,9 @@ class PlayerActivity : Activity() {
             }
             progressRow.addView(
                 timeText,
-                LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.MATCH_PARENT),
+                LinearLayout.LayoutParams(dp(140), ViewGroup.LayoutParams.MATCH_PARENT),
             )
-            addView(progressRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
+            addView(progressRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)))
             val row = LinearLayout(this@PlayerActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
@@ -502,17 +502,17 @@ class PlayerActivity : Activity() {
                 addView(settingsButton, controlLayoutParams())
                 configureBottomControlFocus()
             }
-            addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(76)))
+            addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(50)))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(174),
+                dp(118),
                 Gravity.BOTTOM,
             )
         }
 
     private fun controlLayoutParams(): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(dp(62), dp(62)).apply {
-            marginEnd = dp(12)
+        LinearLayout.LayoutParams(dp(46), dp(46)).apply {
+            marginEnd = dp(8)
         }
 
     private fun controlIconButton(icon: Int, description: String): ImageButton =
@@ -534,7 +534,7 @@ class PlayerActivity : Activity() {
             contentDescription = description
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            textSize = 16f
+            textSize = 15f
             setShadowLayer(2f, 1f, 1f, Color.BLACK)
             background = getDrawable(R.drawable.player_control_button_background)
             isFocusable = true
