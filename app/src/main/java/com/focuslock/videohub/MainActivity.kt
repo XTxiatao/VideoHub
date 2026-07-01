@@ -34,6 +34,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -419,7 +420,7 @@ class MainActivity : Activity() {
         messagePanel.visibility = View.GONE
         posterGrid.visibility = View.VISIBLE
         focusedItem = null
-        status.text = title?.let { "$it · ${values.size} 个剧集" } ?: libraryStatus()
+        status.text = title?.let { "$it · ${values.size} 个集合" } ?: libraryStatus()
         if (values.isEmpty()) {
             renderMessage("没有可显示的内容", "当前缓存中没有可显示的视频。")
             posterGrid.post { focusSelectedTab() }
@@ -506,7 +507,7 @@ class MainActivity : Activity() {
         messagePanel.visibility = View.GONE
         posterGrid.visibility = View.VISIBLE
         focusedItem = null
-        status.text = "${series.items.size} 个视频 · 返回键回到剧集"
+        status.text = "${series.items.size} 个视频 · 返回键回到集合"
 
         if (posterGrid.adapter !== episodeAdapter) {
             posterGrid.adapter = episodeAdapter
@@ -530,17 +531,17 @@ class MainActivity : Activity() {
 
     private fun seriesCardView(): SeriesCardView =
         landscapeCardView().let { view ->
-            SeriesCardView(view.root, view.poster, view.title, view.meta)
+            SeriesCardView(view.root, view.poster, view.title, view.meta, view.duration)
         }
 
     private fun episodeCardView(): EpisodeCardView =
         landscapeCardView(showProgress = true).let { view ->
-            EpisodeCardView(view.root, view.poster, view.title, view.meta, view.progress)
+            EpisodeCardView(view.root, view.poster, view.title, view.meta, view.duration, view.progress)
         }
 
     private fun subscriptionCardView(): SubscriptionCardView =
         landscapeCardView().let { view ->
-            SubscriptionCardView(view.root, view.poster, view.title, view.meta)
+            SubscriptionCardView(view.root, view.poster, view.title, view.meta, view.duration)
         }
 
     private fun landscapeCardView(showProgress: Boolean = false): LandscapeCardView {
@@ -592,6 +593,18 @@ class MainActivity : Activity() {
             maxLines = 1
             setPadding(0, dp(4), 0, 0)
         }
+        val duration = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(8), 0, dp(8), 0)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(5).toFloat()
+                setColor(Color.argb(204, 0, 0, 0))
+            }
+        }
         val progress = ProgressBar(this).apply {
             isIndeterminate = true
             visibility = View.GONE
@@ -607,10 +620,18 @@ class MainActivity : Activity() {
         ))
         overlay.addView(title)
         overlay.addView(meta)
+        root.addView(duration, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(24),
+            Gravity.BOTTOM or Gravity.END,
+        ).apply {
+            rightMargin = dp(10)
+            bottomMargin = dp(10)
+        })
         if (showProgress) {
             root.addView(progress, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER))
         }
-        return LandscapeCardView(root, poster, title, meta, progress)
+        return LandscapeCardView(root, poster, title, meta, duration, progress)
     }
 
     private inner class SeriesAdapter : RecyclerView.Adapter<SeriesViewHolder>() {
@@ -648,16 +669,17 @@ class MainActivity : Activity() {
     private inner class SeriesViewHolder(private val card: SeriesCardView) : RecyclerView.ViewHolder(card.root) {
         fun bind(series: SeriesSummary) {
             card.poster.setImageDrawable(null)
-            loadPoster(series.posterUrl, card.poster, dp(300), dp(169))
+            card.duration.visibility = View.GONE
+            loadPoster(series.posterUrl, card.poster, dp(600), dp(338))
             card.title.text = series.title
-            card.meta.text = "${series.items.size} 个视频 · ${series.group}"
+            card.meta.text = collectionMeta(series)
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) 1.025f else 1f
                 view.scaleY = if (hasFocus) 1.025f else 1f
                 if (hasFocus) {
                     focusedSeriesKey = series.key
-                    status.text = "${series.items.size} 个视频 · OK 打开"
+                    status.text = "${series.title} · ${collectionMeta(series)}"
                 }
             }
             card.root.setOnClickListener {
@@ -714,16 +736,17 @@ class MainActivity : Activity() {
         RecyclerView.ViewHolder(card.root) {
         fun bind(subscription: SubscriptionSummary) {
             card.poster.setImageDrawable(null)
-            loadPoster(subscription.posterUrl, card.poster, dp(300), dp(169))
+            card.duration.visibility = View.GONE
+            loadPoster(subscription.posterUrl, card.poster, dp(600), dp(338))
             card.title.text = subscription.title
-            card.meta.text = "${subscription.series.size} 个剧集 · ${subscription.videoCount} 个视频"
+            card.meta.text = sourceGroupMeta(subscription)
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) 1.025f else 1f
                 view.scaleY = if (hasFocus) 1.025f else 1f
                 if (hasFocus) {
                     focusedSubscriptionKey = subscription.key
-                    status.text = "${subscription.series.size} 个剧集 · OK 打开"
+                    status.text = "${subscription.title} · ${sourceGroupMeta(subscription)}"
                 }
             }
             card.root.setOnClickListener {
@@ -785,9 +808,11 @@ class MainActivity : Activity() {
     private inner class EpisodeViewHolder(private val card: EpisodeCardView) : RecyclerView.ViewHolder(card.root) {
         fun bind(item: VideoItem) {
             card.poster.setImageDrawable(null)
-            loadPoster(item.thumbnailUrl, card.poster, dp(300), dp(169))
+            loadPoster(item.thumbnailUrl, card.poster, dp(600), dp(338))
             card.title.text = item.title
-            card.meta.text = cardMeta(item)
+            card.meta.text = videoTileMeta(item)
+            card.duration.text = formatVideoTileDuration(item.durationSeconds)
+            card.duration.visibility = if (item.durationSeconds > 0L) View.VISIBLE else View.GONE
             card.progress.visibility = if (pendingPlaybackPath == item.remotePath) View.VISIBLE else View.GONE
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
@@ -795,7 +820,7 @@ class MainActivity : Activity() {
                 view.scaleY = if (hasFocus) 1.025f else 1f
                 if (hasFocus) {
                     focusedItem = item
-                    status.text = "OK 播放 · ${cardMeta(item)}"
+                    status.text = "OK 播放 · ${videoTileMeta(item)}"
                 }
             }
             card.root.setOnClickListener {
@@ -823,6 +848,7 @@ class MainActivity : Activity() {
             card.root.scaleX = 1f
             card.root.scaleY = 1f
             card.root.foreground = cardForeground(false)
+            card.duration.visibility = View.GONE
             card.progress.visibility = View.GONE
         }
     }
@@ -832,6 +858,7 @@ class MainActivity : Activity() {
         val poster: ImageView,
         val title: TextView,
         val meta: TextView,
+        val duration: TextView,
     )
 
     private data class EpisodeCardView(
@@ -839,6 +866,7 @@ class MainActivity : Activity() {
         val poster: ImageView,
         val title: TextView,
         val meta: TextView,
+        val duration: TextView,
         val progress: ProgressBar,
     )
 
@@ -847,6 +875,7 @@ class MainActivity : Activity() {
         val poster: ImageView,
         val title: TextView,
         val meta: TextView,
+        val duration: TextView,
     )
 
     private data class LandscapeCardView(
@@ -854,6 +883,7 @@ class MainActivity : Activity() {
         val poster: ImageView,
         val title: TextView,
         val meta: TextView,
+        val duration: TextView,
         val progress: ProgressBar,
     )
 
@@ -867,6 +897,54 @@ class MainActivity : Activity() {
         }.distinct().joinToString(" · ").ifBlank { item.series }
     }
 
+    private fun collectionMeta(series: SeriesSummary): String =
+        buildList {
+            add("${series.items.size} 个视频")
+            series.updatedLabel.takeIf { it.isNotBlank() && it != "未知" }?.let { add("最近 $it") }
+        }.joinToString(" · ")
+
+    private fun sourceGroupMeta(subscription: SubscriptionSummary): String =
+        buildList {
+            add("${subscription.series.size} 个集合")
+            add("${subscription.videoCount} 个视频")
+            subscription.updatedLabel.takeIf { it.isNotBlank() && it != "未知" }?.let { add("最近 $it") }
+        }.joinToString(" · ")
+
+    private fun videoTileMeta(item: VideoItem): String =
+        buildList {
+            val published = formatVideoDate(item.publishedAtForDisplay())
+            if (published != "未知") add("发布 $published")
+            if (item.subtitleResources.isNotEmpty()) add("字幕")
+            val progress = progressFor(item)
+            if (progress.positionMs >= RESUME_THRESHOLD_MS && !progress.isNearlyComplete) add("继续 ${formatDuration(progress.positionMs / 1000)}")
+            if (progress.isNearlyComplete) add("已看完")
+        }.distinct().joinToString(" · ").ifBlank { item.series }
+
+    private fun archiveCollectionLabel(item: VideoItem): String =
+        item.collectionTitle.ifBlank {
+            item.sourceTitle.ifBlank { collectionLabelForSourceUrl(item.sourceUrl).ifBlank { "未命名集合" } }
+        }
+
+    private fun youtubeCollectionLabel(item: VideoItem): String =
+        item.canonicalLibraryCollectionSegment()
+            ?.let { decodePathSegment(it).takeIf { label -> label.isNotBlank() } }
+            ?: item.collectionTitle.trim().ifBlank {
+                item.sourceTitle.trim().ifBlank {
+                    item.group.trim().ifBlank { "未命名集合" }
+                }
+            }
+
+    private fun collectionLabelForSourceUrl(sourceUrl: String): String =
+        runCatching {
+            val parsed = URI(if (sourceUrl.contains("://")) sourceUrl else "https://$sourceUrl")
+            parsed.path
+                .trim('/')
+                .split('/')
+                .lastOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let(::decodePathSegment)
+        }.getOrNull().orEmpty()
+
     private fun recentPlaybackItems(): List<VideoItem> =
         library.items
             .map { item -> item to progressFor(item) }
@@ -878,7 +956,7 @@ class MainActivity : Activity() {
             .map { it.first }
 
     private fun libraryStatus(): String =
-        "${library.subscriptions.size} 个订阅 · ${library.series.size} 个剧集 · ${library.items.size} 个视频"
+        "${library.subscriptions.size} 个来源 · ${library.series.size} 个集合 · ${library.items.size} 个视频"
 
     private fun sortSubtitlesForSelection(files: List<SubtitleFile>): List<SubtitleFile> =
         files.sortedWith(
@@ -1301,36 +1379,126 @@ class MainActivity : Activity() {
                 .thenBy { it.episodeSort }
                 .thenBy { it.title }
         )
-        val series = sortedItems
-            .groupBy { it.seriesKey() }
-            .map { (key, seriesItems) ->
-                val orderedItems = seriesItems.sortedWith(
-                    compareBy<VideoItem> { it.episodeSort }.thenBy { it.title }
-                )
-                SeriesSummary(
-                    key = key,
-                    title = orderedItems.first().series,
-                    group = orderedItems.first().group,
-                    posterUrl = orderedItems.firstOrNull { it.thumbnailUrl.isNotBlank() }?.thumbnailUrl.orEmpty(),
-                    items = orderedItems,
-                )
-            }
-            .sortedWith(compareBy<SeriesSummary> { it.title == UNCATEGORIZED_SERIES }.thenBy { it.group }.thenBy { it.title })
-        val subscriptions = series
-            .groupBy { it.group.groupKey() }
-            .map { (key, subscriptionSeries) ->
-                val orderedSeries = subscriptionSeries.sortedWith(compareBy<SeriesSummary> { it.title })
-                SubscriptionSummary(
-                    key = key,
-                    title = orderedSeries.firstOrNull()?.group.orEmpty().ifBlank { "未分组" },
-                    posterUrl = orderedSeries.firstOrNull { it.posterUrl.isNotBlank() }?.posterUrl.orEmpty(),
-                    series = orderedSeries,
-                    videoCount = orderedSeries.sumOf { it.items.size },
-                )
-            }
-            .sortedWith(compareBy<SubscriptionSummary> { it.title == "未分组" }.thenBy { it.title })
+        val archiveCollections = buildArchiveCollections(sortedItems)
+        val youtubeCollections = buildYouTubeCollections(sortedItems)
+        val groupedServerPaths = (archiveCollections + youtubeCollections)
+            .flatMap { collection -> collection.items.map { it.remotePath } }
+            .filter { it.isNotBlank() }
+            .toSet()
+        val fallbackCollections = buildFallbackCollections(
+            sortedItems.filter { it.remotePath !in groupedServerPaths }
+        )
+        val series = (archiveCollections + youtubeCollections + fallbackCollections)
+            .sortedWith(
+                compareByDescending<SeriesSummary> { it.sortKey }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.group }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+            )
+        val subscriptions = buildSourceGroups(archiveCollections, youtubeCollections, fallbackCollections)
         return VideoLibrary(sortedItems, series, subscriptions)
     }
+
+    private fun buildArchiveCollections(items: List<VideoItem>): List<SeriesSummary> =
+        items.filter { it.isArchiveVideo() }
+            .groupBy { it.archiveCollectionKey() }
+            .map { (key, values) ->
+                val orderedItems = values.sortedWith(collectionItemsComparator())
+                val newest = orderedItems.maxByOrNull { it.updatedSortKey() } ?: orderedItems.first()
+                SeriesSummary(
+                    key = "${SOURCE_ARCHIVE_115}:$key",
+                    title = archiveCollectionLabel(newest),
+                    group = SOURCE_ARCHIVE_115_LABEL,
+                    posterUrl = newest.thumbnailUrl.ifBlank {
+                        orderedItems.firstOrNull { it.thumbnailUrl.isNotBlank() }?.thumbnailUrl.orEmpty()
+                    },
+                    items = orderedItems,
+                    updatedLabel = formatVideoDate(newest.publishedAtForDisplay()),
+                    sortKey = newest.updatedSortKey(),
+                    sourceKind = SOURCE_ARCHIVE_115,
+                )
+            }
+
+    private fun buildYouTubeCollections(items: List<VideoItem>): List<SeriesSummary> =
+        items.filter { it.isYouTubeSubscriptionVideo() }
+            .groupBy { it.youtubeCollectionKey() }
+            .map { (key, values) ->
+                val orderedItems = values.sortedWith(collectionItemsComparator())
+                val newest = orderedItems.maxByOrNull { it.updatedSortKey() } ?: orderedItems.first()
+                SeriesSummary(
+                    key = "${SOURCE_YOUTUBE}:$key",
+                    title = youtubeCollectionLabel(newest),
+                    group = SOURCE_YOUTUBE_LABEL,
+                    posterUrl = newest.thumbnailUrl.ifBlank {
+                        orderedItems.firstOrNull { it.thumbnailUrl.isNotBlank() }?.thumbnailUrl.orEmpty()
+                    },
+                    items = orderedItems,
+                    updatedLabel = formatVideoDate(newest.publishedAtForDisplay()),
+                    sortKey = newest.updatedSortKey(),
+                    sourceKind = SOURCE_YOUTUBE,
+                )
+            }
+
+    private fun buildFallbackCollections(items: List<VideoItem>): List<SeriesSummary> =
+        items.groupBy { it.seriesKey() }
+            .map { (key, values) ->
+                val orderedItems = values.sortedWith(collectionItemsComparator())
+                val newest = orderedItems.maxByOrNull { it.updatedSortKey() } ?: orderedItems.first()
+                SeriesSummary(
+                    key = "${SOURCE_OTHER}:$key",
+                    title = orderedItems.first().series,
+                    group = orderedItems.first().group,
+                    posterUrl = newest.thumbnailUrl.ifBlank {
+                        orderedItems.firstOrNull { it.thumbnailUrl.isNotBlank() }?.thumbnailUrl.orEmpty()
+                    },
+                    items = orderedItems,
+                    updatedLabel = formatVideoDate(newest.publishedAtForDisplay()),
+                    sortKey = newest.updatedSortKey(),
+                    sourceKind = SOURCE_OTHER,
+                )
+            }
+
+    private fun buildSourceGroups(
+        archiveCollections: List<SeriesSummary>,
+        youtubeCollections: List<SeriesSummary>,
+        fallbackCollections: List<SeriesSummary>,
+    ): List<SubscriptionSummary> =
+        buildList {
+            sourceGroup(SOURCE_ARCHIVE_115, SOURCE_ARCHIVE_115_LABEL, archiveCollections)?.also(::add)
+            sourceGroup(SOURCE_YOUTUBE, SOURCE_YOUTUBE_LABEL, youtubeCollections)?.also(::add)
+            fallbackCollections
+                .groupBy { it.group.groupKey() }
+                .mapNotNull { (key, collections) ->
+                    sourceGroup("${SOURCE_OTHER}:$key", collections.firstOrNull()?.group.orEmpty().ifBlank { "未分组" }, collections)
+                }
+                .sortedWith(compareBy<SubscriptionSummary> { it.title == "未分组" }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.title })
+                .forEach(::add)
+        }
+
+    private fun sourceGroup(key: String, title: String, collections: List<SeriesSummary>): SubscriptionSummary? {
+        if (collections.isEmpty()) return null
+        val orderedCollections = collections.sortedWith(
+            compareByDescending<SeriesSummary> { it.sortKey }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+        )
+        val newest = orderedCollections.maxByOrNull { it.sortKey } ?: orderedCollections.first()
+        return SubscriptionSummary(
+            key = key,
+            title = title,
+            posterUrl = newest.posterUrl.ifBlank {
+                orderedCollections.firstOrNull { it.posterUrl.isNotBlank() }?.posterUrl.orEmpty()
+            },
+            series = orderedCollections,
+            videoCount = orderedCollections.sumOf { it.items.size },
+            updatedLabel = newest.updatedLabel,
+            sortKey = newest.sortKey,
+        )
+    }
+
+    private fun collectionItemsComparator(): Comparator<VideoItem> =
+        compareBy<VideoItem> { it.episodeSort }
+            .thenByDescending { it.updatedSortKey() }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+            .thenBy { it.id.ifBlank { it.remotePath } }
 
     private fun VideoItem.isArchiveVideo(): Boolean {
         if (sourceKind.trim() == VIDEO_SCOPE_KIND_ARCHIVE_115 || sourceKind.trim() == "other_video") return true
@@ -1802,6 +1970,45 @@ class MainActivity : Activity() {
         return if (hours > 0) "${hours}h ${minutes}m" else "${minutes}m"
     }
 
+    private fun formatVideoTileDuration(seconds: Long): String {
+        if (seconds <= 0L) return ""
+        val hours = seconds / 3600
+        val minutes = (seconds % 3600) / 60
+        val secs = seconds % 60
+        return if (hours > 0) {
+            "%d:%02d:%02d".format(hours, minutes, secs)
+        } else {
+            "%d:%02d".format(minutes, secs)
+        }
+    }
+
+    private fun formatVideoDate(value: String): String {
+        val preciseTimestamp = runCatching { java.time.Instant.parse(value.trim()) }
+            .getOrNull()
+            ?.atZone(java.time.ZoneId.systemDefault())
+            ?.toLocalDateTime()
+        if (preciseTimestamp != null) {
+            return "%04d-%02d-%02d".format(
+                preciseTimestamp.year,
+                preciseTimestamp.monthValue,
+                preciseTimestamp.dayOfMonth,
+            )
+        }
+        val digits = value.filter { it.isDigit() }
+        if (digits.length >= 8) {
+            return "${digits.take(4)}-${digits.substring(4, 6)}-${digits.substring(6, 8)}"
+        }
+        return value.ifBlank { "未知" }
+    }
+
+    private fun VideoItem.publishedAtForDisplay(): String =
+        uploadDate.ifBlank { updatedAt.ifBlank { downloadedAt } }
+
+    private fun decodePathSegment(value: String): String =
+        runCatching { URLDecoder.decode(value, StandardCharsets.UTF_8.name()) }
+            .getOrDefault(value)
+            .trim()
+
     private fun android.database.Cursor.stringAt(index: Int): String =
         if (isNull(index)) "" else getString(index).orEmpty().trim()
 
@@ -1880,6 +2087,9 @@ class MainActivity : Activity() {
         val group: String,
         val posterUrl: String,
         val items: List<VideoItem>,
+        val updatedLabel: String,
+        val sortKey: Long,
+        val sourceKind: String,
     )
 
     private data class SubscriptionSummary(
@@ -1888,6 +2098,8 @@ class MainActivity : Activity() {
         val posterUrl: String,
         val series: List<SeriesSummary>,
         val videoCount: Int,
+        val updatedLabel: String,
+        val sortKey: Long,
     )
 
     private data class VideoItem(
@@ -2110,12 +2322,17 @@ class MainActivity : Activity() {
         private const val UNCATEGORIZED_SERIES = "未归入剧集"
         private const val DB_CACHE_TTL_MS = 10L * 60 * 1000
         private const val RESUME_THRESHOLD_MS = 30L * 1000
-        private const val POSTER_GRID_COLUMNS = 6
-        private const val EPISODE_GRID_COLUMNS = 6
+        private const val POSTER_GRID_COLUMNS = 3
+        private const val EPISODE_GRID_COLUMNS = 3
         private const val VIEW_TYPE_SERIES = 1
         private const val VIEW_TYPE_EPISODE = 2
         private const val VIEW_TYPE_SUBSCRIPTION = 3
         private const val VIDEO_SCOPE_KIND_ARCHIVE_115 = "archive115"
+        private const val SOURCE_ARCHIVE_115 = "__archive_115"
+        private const val SOURCE_ARCHIVE_115_LABEL = "115网盘"
+        private const val SOURCE_YOUTUBE = "__youtube"
+        private const val SOURCE_YOUTUBE_LABEL = "YouTube"
+        private const val SOURCE_OTHER = "__other"
         private const val PREF_DB_CACHE_AT = "db_cache_at_ms"
         private const val PREF_ALIST_TOKEN = "alist_token"
         private val VIDEO_RESOURCE_COLUMNS = arrayOf(
