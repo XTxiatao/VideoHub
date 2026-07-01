@@ -62,6 +62,8 @@ class MainActivity : Activity() {
     private var currentSeries: SeriesSummary? = null
     private val tabViewIds = mutableMapOf<ContentTab, Int>()
     private var suppressTabFocusSwitch = false
+    private var focusMode: FocusMode = FocusMode.TABS
+    private var focusRequestVersion: Int = 0
     private var focusedItem: VideoItem? = null
     private var focusedSeriesKey: String? = null
     private var focusedSubscriptionKey: String? = null
@@ -93,8 +95,13 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && handleGridNavigationKey(event.keyCode)) {
-            return true
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (focusMode == FocusMode.TABS && handleTabNavigationKey(event.keyCode)) {
+                return true
+            }
+            if (focusMode == FocusMode.GRID && handleGridNavigationKey(event.keyCode)) {
+                return true
+            }
         }
         return super.dispatchKeyEvent(event)
     }
@@ -112,7 +119,8 @@ class MainActivity : Activity() {
             }
             if (selectedTab == ContentTab.SUBSCRIPTIONS && selectedSubscription != null) {
                 selectedSubscription = null
-                renderCurrentTab()
+                renderCurrentTab(requestContentFocus = false)
+                focusSelectedTab()
                 return true
             }
             if (isFocusInContentArea()) {
@@ -270,16 +278,14 @@ class MainActivity : Activity() {
             setPadding(dp(22), dp(6), dp(22), dp(6))
             setOnClickListener {
                 switchToTab(tab, requestContentFocus = false)
+                focusTab(tab)
             }
-            setOnFocusChangeListener { view, hasFocus ->
+            setOnFocusChangeListener { _, hasFocus ->
                 if (hasFocus) {
+                    beginFocusRequest(FocusMode.TABS)
                     updateTabs()
-                    if (!suppressTabFocusSwitch) {
-                        view.post {
-                            if (view.hasFocus() && !suppressTabFocusSwitch) {
-                                switchToTab(tab, requestContentFocus = false)
-                            }
-                        }
+                    if (!suppressTabFocusSwitch && tab != selectedTab) {
+                        switchToTab(tab, requestContentFocus = false)
                     }
                 } else {
                     updateTabs()
@@ -326,9 +332,30 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun beginFocusRequest(mode: FocusMode): Int {
+        focusMode = mode
+        focusRequestVersion += 1
+        return focusRequestVersion
+    }
+
+    private fun isCurrentFocusRequest(version: Int, mode: FocusMode): Boolean =
+        focusRequestVersion == version && focusMode == mode
+
     private fun focusSelectedTab() {
+        focusTab(selectedTab)
+    }
+
+    private fun focusTab(tab: ContentTab) {
         if (!::tabsRow.isInitialized) return
-        tabsRow.getChildAt(selectedTab.ordinal)?.requestFocus()
+        val version = beginFocusRequest(FocusMode.TABS)
+        tabsRow.getChildAt(tab.ordinal)?.requestFocus()
+        updateTabs()
+        tabsRow.post {
+            if (isCurrentFocusRequest(version, FocusMode.TABS)) {
+                tabsRow.getChildAt(selectedTab.ordinal)?.requestFocus()
+                updateTabs()
+            }
+        }
     }
 
     private fun isFocusInTabs(): Boolean =
@@ -369,6 +396,45 @@ class MainActivity : Activity() {
             View.NO_ID
         }
         card.nextFocusDownId = if (adapterPosition + spanCount >= itemCount) card.id else View.NO_ID
+    }
+
+    private fun handleTabNavigationKey(keyCode: Int): Boolean {
+        if (keyCode !in GRID_NAVIGATION_KEYS) return false
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                val target = ContentTab.values()
+                    .getOrNull((selectedTab.ordinal - 1).coerceAtLeast(0))
+                    ?: selectedTab
+                if (target != selectedTab) switchToTab(target, requestContentFocus = false)
+                focusTab(target)
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                val target = ContentTab.values()
+                    .getOrNull((selectedTab.ordinal + 1).coerceAtMost(ContentTab.values().lastIndex))
+                    ?: selectedTab
+                if (target != selectedTab) switchToTab(target, requestContentFocus = false)
+                focusTab(target)
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                focusFirstVisibleGridItem()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_UP -> true
+            else -> false
+        }
+    }
+
+    private fun focusFirstVisibleGridItem() {
+        if (!::posterGrid.isInitialized || posterGrid.visibility != View.VISIBLE) return
+        val itemCount = posterGrid.adapter?.itemCount ?: return
+        if (itemCount <= 0) return
+        val firstVisible = (posterGrid.layoutManager as? GridLayoutManager)
+            ?.findFirstVisibleItemPosition()
+            ?.takeIf { it != RecyclerView.NO_POSITION }
+            ?: 0
+        focusGridPosition(firstVisible.coerceIn(0, itemCount - 1))
     }
 
     private fun handleGridNavigationKey(keyCode: Int): Boolean {
@@ -450,6 +516,7 @@ class MainActivity : Activity() {
     private fun focusGridPosition(adapterPosition: Int) {
         val itemCount = posterGrid.adapter?.itemCount ?: return
         if (itemCount <= 0) return
+        val version = beginFocusRequest(FocusMode.GRID)
         val target = adapterPosition.coerceIn(0, itemCount - 1)
         val holder = posterGrid.findViewHolderForAdapterPosition(target)
         if (holder != null) {
@@ -464,6 +531,7 @@ class MainActivity : Activity() {
             ?.scrollToPositionWithOffset(target, posterGrid.paddingTop)
             ?: posterGrid.scrollToPosition(target)
         posterGrid.post {
+            if (!isCurrentFocusRequest(version, FocusMode.GRID)) return@post
             val boundHolder = posterGrid.findViewHolderForAdapterPosition(target)
             if (boundHolder != null) {
                 boundHolder.itemView.requestFocus()
@@ -472,7 +540,24 @@ class MainActivity : Activity() {
                     false,
                 )
             } else {
-                posterGrid.post { focusChildAt(target) }
+                posterGrid.post {
+                    if (isCurrentFocusRequest(version, FocusMode.GRID)) focusChildAt(target)
+                }
+            }
+        }
+    }
+
+    private fun scheduleGridFocusAt(adapterPosition: Int, offset: Int = 0) {
+        val itemCount = posterGrid.adapter?.itemCount ?: return
+        if (itemCount <= 0) return
+        val target = adapterPosition.coerceIn(0, itemCount - 1)
+        val version = beginFocusRequest(FocusMode.GRID)
+        posterGrid.post {
+            if (!isCurrentFocusRequest(version, FocusMode.GRID)) return@post
+            (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(target, offset)
+                ?: posterGrid.scrollToPosition(target)
+            posterGrid.post {
+                if (isCurrentFocusRequest(version, FocusMode.GRID)) focusChildAt(target)
             }
         }
     }
@@ -658,7 +743,7 @@ class MainActivity : Activity() {
         status.text = if (recent.isEmpty()) libraryStatus() else "${recent.size} 个最近播放 · ${libraryStatus()}"
         if (recent.isEmpty()) {
             renderMessage("暂无最近播放", "看过的视频会显示在这里。")
-            if (requestContentFocus) posterGrid.post { focusSelectedTab() }
+            if (requestContentFocus) focusSelectedTab()
             return
         }
         updateGridContent {
@@ -669,10 +754,7 @@ class MainActivity : Activity() {
             episodeAdapter.submit(recent)
         }
         if (requestContentFocus) {
-            posterGrid.post {
-                (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(0, 0)
-                posterGrid.post { focusChildAt(0) }
-            }
+            scheduleGridFocusAt(0, offset = 0)
         }
     }
 
@@ -687,7 +769,7 @@ class MainActivity : Activity() {
         status.text = title?.let { "$it · ${values.size} 个集合" } ?: libraryStatus()
         if (values.isEmpty()) {
             renderMessage("没有可显示的内容", "${title ?: "当前分组"} 没有可显示的视频。")
-            if (requestContentFocus) posterGrid.post { focusSelectedTab() }
+            if (requestContentFocus) focusSelectedTab()
             return
         }
         updateGridContent {
@@ -698,14 +780,11 @@ class MainActivity : Activity() {
             seriesAdapter.submit(values)
         }
         if (requestContentFocus) {
-            posterGrid.post {
-                val targetIndex = focusedSeriesKey
-                    ?.let { key -> values.indexOfFirst { it.key == key } }
-                    ?.takeIf { it >= 0 }
-                    ?: seriesScrollPosition.coerceIn(0, (values.size - 1).coerceAtLeast(0))
-                (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(targetIndex, 0)
-                posterGrid.post { focusChildAt(targetIndex) }
-            }
+            val targetIndex = focusedSeriesKey
+                ?.let { key -> values.indexOfFirst { it.key == key } }
+                ?.takeIf { it >= 0 }
+                ?: seriesScrollPosition.coerceIn(0, (values.size - 1).coerceAtLeast(0))
+            scheduleGridFocusAt(targetIndex, offset = 0)
         }
     }
 
@@ -716,7 +795,7 @@ class MainActivity : Activity() {
         status.text = "${library.subscriptions.size} 个订阅 · ${libraryStatus()}"
         if (library.subscriptions.isEmpty()) {
             renderMessage("没有订阅", "当前缓存中没有可显示的订阅分组。")
-            posterGrid.post { focusSelectedTab() }
+            focusSelectedTab()
             return
         }
         updateGridContent {
@@ -726,14 +805,11 @@ class MainActivity : Activity() {
             (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = POSTER_GRID_COLUMNS
             subscriptionAdapter.submit(library.subscriptions)
         }
-        posterGrid.post {
-            val targetIndex = focusedSubscriptionKey
-                ?.let { key -> library.subscriptions.indexOfFirst { it.key == key } }
-                ?.takeIf { it >= 0 }
-                ?: subscriptionScrollPosition.coerceIn(0, (library.subscriptions.size - 1).coerceAtLeast(0))
-            (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(targetIndex, 0)
-            posterGrid.post { focusChildAt(targetIndex) }
-        }
+        val targetIndex = focusedSubscriptionKey
+            ?.let { key -> library.subscriptions.indexOfFirst { it.key == key } }
+            ?.takeIf { it >= 0 }
+            ?: subscriptionScrollPosition.coerceIn(0, (library.subscriptions.size - 1).coerceAtLeast(0))
+        scheduleGridFocusAt(targetIndex, offset = 0)
     }
 
     private fun renderStartupSnapshot(): Boolean {
@@ -786,10 +862,7 @@ class MainActivity : Activity() {
             (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = EPISODE_GRID_COLUMNS
             episodeAdapter.submit(series.items)
         }
-        posterGrid.post {
-            (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(0, 0)
-            posterGrid.post { focusChildAt(0) }
-        }
+        scheduleGridFocusAt(0, offset = 0)
     }
 
     private fun focusChildAt(adapterPosition: Int) {
@@ -2475,6 +2548,11 @@ class MainActivity : Activity() {
         RECENT("最近播放"),
         SERIES("剧集"),
         SUBSCRIPTIONS("订阅"),
+    }
+
+    private enum class FocusMode {
+        TABS,
+        GRID,
     }
 
     private data class AListConfig(
