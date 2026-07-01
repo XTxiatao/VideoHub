@@ -61,6 +61,7 @@ class MainActivity : Activity() {
     private var selectedTab: ContentTab = ContentTab.RECENT
     private var selectedSubscription: SubscriptionSummary? = null
     private var currentSeries: SeriesSummary? = null
+    private val tabViewIds = mutableMapOf<ContentTab, Int>()
     private var focusedItem: VideoItem? = null
     private var focusedSeriesKey: String? = null
     private var focusedSubscriptionKey: String? = null
@@ -223,6 +224,8 @@ class MainActivity : Activity() {
 
     private fun tabView(tab: ContentTab): TextView =
         TextView(this).apply {
+            id = View.generateViewId()
+            tabViewIds[tab] = id
             text = tab.title
             gravity = Gravity.CENTER
             isFocusable = true
@@ -231,13 +234,27 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(18), 0, dp(18), 0)
             setOnClickListener {
-                selectedTab = tab
-                currentSeries = null
-                selectedSubscription = null
-                renderCurrentTab()
+                switchToTab(tab, requestContentFocus = false)
             }
-            setOnFocusChangeListener { _, _ -> updateTabs() }
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) {
+                    switchToTab(tab, requestContentFocus = false)
+                } else {
+                    updateTabs()
+                }
+            }
         }
+
+    private fun switchToTab(tab: ContentTab, requestContentFocus: Boolean) {
+        if (selectedTab == tab && currentSeries == null && selectedSubscription == null) {
+            updateTabs()
+            return
+        }
+        selectedTab = tab
+        currentSeries = null
+        selectedSubscription = null
+        renderCurrentTab(requestContentFocus)
+    }
 
     private fun updateTabs() {
         if (!::tabsRow.isInitialized) return
@@ -254,6 +271,18 @@ class MainActivity : Activity() {
     private fun focusSelectedTab() {
         if (!::tabsRow.isInitialized) return
         tabsRow.getChildAt(selectedTab.ordinal)?.requestFocus()
+    }
+
+    private fun selectedTabViewId(): Int =
+        tabViewIds[selectedTab] ?: View.NO_ID
+
+    private fun handleCardNavigationKey(adapterPosition: Int, keyCode: Int, event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN || keyCode != KeyEvent.KEYCODE_DPAD_UP) return false
+        if (adapterPosition == RecyclerView.NO_POSITION) return false
+        val spanCount = (posterGrid.layoutManager as? GridLayoutManager)?.spanCount ?: POSTER_GRID_COLUMNS
+        if (adapterPosition >= spanCount) return false
+        focusSelectedTab()
+        return true
     }
 
     private fun loadVideoWall() {
@@ -378,14 +407,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun renderCurrentTab() {
+    private fun renderCurrentTab(requestContentFocus: Boolean = true) {
         updateTabs()
         when (selectedTab) {
-            ContentTab.RECENT -> renderRecentGrid()
-            ContentTab.SERIES -> renderSeriesGrid(archiveSeries(), SOURCE_ARCHIVE_115_LABEL)
+            ContentTab.RECENT -> renderRecentGrid(requestContentFocus)
+            ContentTab.SERIES -> renderSeriesGrid(archiveSeries(), SOURCE_ARCHIVE_115_LABEL, requestContentFocus)
             ContentTab.SUBSCRIPTIONS -> {
                 selectedSubscription = null
-                renderSeriesGrid(youtubeSeries(), SOURCE_YOUTUBE_LABEL)
+                renderSeriesGrid(youtubeSeries(), SOURCE_YOUTUBE_LABEL, requestContentFocus)
             }
         }
     }
@@ -396,7 +425,7 @@ class MainActivity : Activity() {
     private fun youtubeSeries(): List<SeriesSummary> =
         library.series.filter { it.sourceKind == SOURCE_YOUTUBE }
 
-    private fun renderRecentGrid() {
+    private fun renderRecentGrid(requestContentFocus: Boolean = true) {
         messagePanel.visibility = View.GONE
         posterGrid.visibility = View.VISIBLE
         focusedItem = null
@@ -404,7 +433,7 @@ class MainActivity : Activity() {
         status.text = if (recent.isEmpty()) libraryStatus() else "${recent.size} 个最近播放 · ${libraryStatus()}"
         if (recent.isEmpty()) {
             renderMessage("暂无最近播放", "看过的视频会显示在这里。")
-            posterGrid.post { focusSelectedTab() }
+            if (requestContentFocus) posterGrid.post { focusSelectedTab() }
             return
         }
         if (posterGrid.adapter !== episodeAdapter) {
@@ -412,20 +441,26 @@ class MainActivity : Activity() {
         }
         (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = EPISODE_GRID_COLUMNS
         episodeAdapter.submit(recent)
-        posterGrid.post {
-            (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(0, 0)
-            posterGrid.post { focusChildAt(0) }
+        if (requestContentFocus) {
+            posterGrid.post {
+                (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(0, 0)
+                posterGrid.post { focusChildAt(0) }
+            }
         }
     }
 
-    private fun renderSeriesGrid(values: List<SeriesSummary>, title: String? = null) {
+    private fun renderSeriesGrid(
+        values: List<SeriesSummary>,
+        title: String? = null,
+        requestContentFocus: Boolean = true,
+    ) {
         messagePanel.visibility = View.GONE
         posterGrid.visibility = View.VISIBLE
         focusedItem = null
         status.text = title?.let { "$it · ${values.size} 个集合" } ?: libraryStatus()
         if (values.isEmpty()) {
             renderMessage("没有可显示的内容", "${title ?: "当前分组"} 没有可显示的视频。")
-            posterGrid.post { focusSelectedTab() }
+            if (requestContentFocus) posterGrid.post { focusSelectedTab() }
             return
         }
         if (posterGrid.adapter !== seriesAdapter) {
@@ -433,13 +468,15 @@ class MainActivity : Activity() {
         }
         (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = POSTER_GRID_COLUMNS
         seriesAdapter.submit(values)
-        posterGrid.post {
-            val targetIndex = focusedSeriesKey
-                ?.let { key -> values.indexOfFirst { it.key == key } }
-                ?.takeIf { it >= 0 }
-                ?: seriesScrollPosition.coerceIn(0, (values.size - 1).coerceAtLeast(0))
-            (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(targetIndex, 0)
-            posterGrid.post { focusChildAt(targetIndex) }
+        if (requestContentFocus) {
+            posterGrid.post {
+                val targetIndex = focusedSeriesKey
+                    ?.let { key -> values.indexOfFirst { it.key == key } }
+                    ?.takeIf { it >= 0 }
+                    ?: seriesScrollPosition.coerceIn(0, (values.size - 1).coerceAtLeast(0))
+                (posterGrid.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(targetIndex, 0)
+                posterGrid.post { focusChildAt(targetIndex) }
+            }
         }
     }
 
@@ -561,6 +598,7 @@ class MainActivity : Activity() {
             isClickable = true
             background = panelBackground(false)
             foreground = cardForeground(false)
+            clipToOutline = true
             clipChildren = false
             clipToPadding = false
             layoutParams = RecyclerView.LayoutParams(
@@ -675,6 +713,7 @@ class MainActivity : Activity() {
             loadPoster(series.posterUrl, card.poster, dp(600), dp(338))
             card.title.text = series.title
             card.meta.text = collectionMeta(series)
+            card.root.nextFocusUpId = selectedTabViewId()
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) 1.025f else 1f
@@ -691,12 +730,16 @@ class MainActivity : Activity() {
                 currentSeries = series
                 renderEpisodeGrid(series)
             }
+            card.root.setOnKeyListener { _, keyCode, event ->
+                handleCardNavigationKey(bindingAdapterPosition, keyCode, event)
+            }
         }
 
         fun clear() {
             card.poster.setImageDrawable(null)
             card.root.setOnFocusChangeListener(null)
             card.root.setOnClickListener(null)
+            card.root.setOnKeyListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
             card.root.foreground = cardForeground(false)
@@ -742,6 +785,7 @@ class MainActivity : Activity() {
             loadPoster(subscription.posterUrl, card.poster, dp(600), dp(338))
             card.title.text = subscription.title
             card.meta.text = sourceGroupMeta(subscription)
+            card.root.nextFocusUpId = selectedTabViewId()
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) 1.025f else 1f
@@ -758,12 +802,16 @@ class MainActivity : Activity() {
                 selectedSubscription = subscription
                 renderSeriesGrid(subscription.series, subscription.title)
             }
+            card.root.setOnKeyListener { _, keyCode, event ->
+                handleCardNavigationKey(bindingAdapterPosition, keyCode, event)
+            }
         }
 
         fun clear() {
             card.poster.setImageDrawable(null)
             card.root.setOnFocusChangeListener(null)
             card.root.setOnClickListener(null)
+            card.root.setOnKeyListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
             card.root.foreground = cardForeground(false)
@@ -816,6 +864,7 @@ class MainActivity : Activity() {
             card.duration.text = formatVideoTileDuration(item.durationSeconds)
             card.duration.visibility = if (item.durationSeconds > 0L) View.VISIBLE else View.GONE
             card.progress.visibility = if (pendingPlaybackPath == item.remotePath) View.VISIBLE else View.GONE
+            card.root.nextFocusUpId = selectedTabViewId()
             card.root.setOnFocusChangeListener { view, hasFocus ->
                 (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) 1.025f else 1f
@@ -831,6 +880,7 @@ class MainActivity : Activity() {
             card.root.setOnKeyListener { _, keyCode, event ->
                 if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
                 when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> handleCardNavigationKey(bindingAdapterPosition, keyCode, event)
                     KeyEvent.KEYCODE_MEDIA_PLAY,
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                     KeyEvent.KEYCODE_BUTTON_R1 -> {
@@ -894,7 +944,6 @@ class MainActivity : Activity() {
         return buildList {
             if (progress.positionMs >= RESUME_THRESHOLD_MS && !progress.isNearlyComplete) add("继续 ${formatDuration(progress.positionMs / 1000)}")
             if (progress.isNearlyComplete) add("已看完")
-            if (item.subtitleResources.isNotEmpty()) add("字幕")
             if (item.meta.isNotBlank()) add(item.meta)
         }.distinct().joinToString(" · ").ifBlank { item.series }
     }
@@ -916,7 +965,6 @@ class MainActivity : Activity() {
         buildList {
             val published = formatVideoDate(item.publishedAtForDisplay())
             if (published != "未知") add("发布 $published")
-            if (item.subtitleResources.isNotEmpty()) add("字幕")
             val progress = progressFor(item)
             if (progress.positionMs >= RESUME_THRESHOLD_MS && !progress.isNearlyComplete) add("继续 ${formatDuration(progress.positionMs / 1000)}")
             if (progress.isNearlyComplete) add("已看完")
@@ -1346,7 +1394,7 @@ class MainActivity : Activity() {
             .ifBlank { seriesFromPath(title, pathParts) }
             .ifBlank { source }
             .ifBlank { UNCATEGORIZED_SERIES }
-        val meta = listOf(formatDuration(durationSeconds), if (subtitles.isNotEmpty()) "字幕" else "", source)
+        val meta = listOf(formatDuration(durationSeconds), source)
             .filter { value -> value.isNotBlank() }
             .joinToString(" · ")
         return VideoItem(
@@ -2003,23 +2051,56 @@ class MainActivity : Activity() {
     }
 
     private fun formatVideoDate(value: String): String {
-        val preciseTimestamp = runCatching { java.time.Instant.parse(value.trim()) }
+        val trimmed = value.trim()
+        if (trimmed.isBlank()) return "未知"
+
+        val preciseTimestamp = runCatching { java.time.Instant.parse(trimmed) }
             .getOrNull()
             ?.atZone(java.time.ZoneId.systemDefault())
             ?.toLocalDateTime()
         if (preciseTimestamp != null) {
+            return formatDateTime(preciseTimestamp)
+        }
+
+        val localTimestamp = runCatching { java.time.LocalDateTime.parse(trimmed) }
+            .getOrNull()
+        if (localTimestamp != null) {
+            return formatDateTime(localTimestamp)
+        }
+
+        val localDate = runCatching { java.time.LocalDate.parse(trimmed) }.getOrNull()
+        if (localDate != null) {
             return "%04d-%02d-%02d".format(
-                preciseTimestamp.year,
-                preciseTimestamp.monthValue,
-                preciseTimestamp.dayOfMonth,
+                localDate.year,
+                localDate.monthValue,
+                localDate.dayOfMonth,
             )
         }
-        val digits = value.filter { it.isDigit() }
+
+        val digits = trimmed.filter { it.isDigit() }
+        if (digits.length >= 14) {
+            return "${digits.take(4)}-${digits.substring(4, 6)}-${digits.substring(6, 8)} " +
+                "${digits.substring(8, 10)}:${digits.substring(10, 12)}:${digits.substring(12, 14)}"
+        }
+        if (digits.length >= 12) {
+            return "${digits.take(4)}-${digits.substring(4, 6)}-${digits.substring(6, 8)} " +
+                "${digits.substring(8, 10)}:${digits.substring(10, 12)}:00"
+        }
         if (digits.length >= 8) {
             return "${digits.take(4)}-${digits.substring(4, 6)}-${digits.substring(6, 8)}"
         }
-        return value.ifBlank { "未知" }
+        return trimmed
     }
+
+    private fun formatDateTime(value: java.time.LocalDateTime): String =
+        "%04d-%02d-%02d %02d:%02d:%02d".format(
+            value.year,
+            value.monthValue,
+            value.dayOfMonth,
+            value.hour,
+            value.minute,
+            value.second,
+        )
 
     private fun VideoItem.publishedAtForDisplay(): String =
         uploadDate.ifBlank { updatedAt.ifBlank { downloadedAt } }
