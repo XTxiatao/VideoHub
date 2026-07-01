@@ -1,6 +1,7 @@
 package com.focuslock.videohub
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
@@ -587,11 +588,12 @@ class MainActivity : Activity() {
         val now = System.currentTimeMillis()
         val dbFile = File(cacheDir, "video_library.db")
         val hasCachedDb = dbFile.isFile && dbFile.length() > 0L
+        val localDbDirty = prefs.getLong(PREF_LOCAL_DB_DIRTY_AT, 0L) > prefs.getLong(PREF_LOCAL_DB_SYNCED_AT, 0L)
         val cachedAt = prefs.getLong(PREF_DB_CACHE_AT, 0L)
             .takeIf { it > 0L }
             ?: dbFile.lastModified().takeIf { it > 0L }
             ?: lastRefreshMs
-        val cacheFresh = hasCachedDb && cachedAt > 0L && now - cachedAt < DB_CACHE_TTL_MS
+        val cacheFresh = hasCachedDb && !localDbDirty && cachedAt > 0L && now - cachedAt < DB_CACHE_TTL_MS
         if (cacheFresh) lastRefreshMs = cachedAt
 
         // Fast path: open the cached DB immediately, show last known video wall, then refresh in background.
@@ -655,9 +657,23 @@ class MainActivity : Activity() {
         val result = runCatching {
             val client = AListClient(AListConfig(), prefs)
             val dbFile = File(cacheDir, "video_library.db")
-            client.downloadVideoDatabase(dbFile)
-            prefs.edit().putLong(PREF_DB_CACHE_AT, System.currentTimeMillis()).apply()
-            lastRefreshMs = System.currentTimeMillis()
+            val downloadedDb = File(cacheDir, "video_library.db.next")
+            client.downloadVideoDatabase(downloadedDb)
+            val oldItems = if (dbFile.isFile && dbFile.length() > 0L) readVideoItems(dbFile) else emptyList()
+            val newItems = readVideoItems(downloadedDb)
+            val diff = diffVideoDatabases(oldItems, newItems)
+            clearCachesForChangedVideos(diff.changedItems)
+            replaceFile(downloadedDb, dbFile)
+            val syncedAt = System.currentTimeMillis()
+            prefs.edit()
+                .putLong(PREF_DB_CACHE_AT, syncedAt)
+                .putLong(PREF_LOCAL_DB_SYNCED_AT, syncedAt)
+                .apply()
+            lastRefreshMs = syncedAt
+            Log.i(
+                TAG,
+                "AList DB diff sync added=${diff.added} updated=${diff.updated} removed=${diff.removed} unchanged=${diff.unchanged}",
+            )
             val items = readVideoItems(dbFile)
             writeStartupSnapshot(items)
             buildVideoLibrary(items)
@@ -1037,6 +1053,10 @@ class MainActivity : Activity() {
                 currentSeries = series
                 renderEpisodeGrid(series)
             }
+            card.root.setOnLongClickListener {
+                confirmDeleteSeries(series)
+                true
+            }
             card.root.setOnKeyListener { _, keyCode, event ->
                 handleCardNavigationKey(bindingAdapterPosition, keyCode, event)
             }
@@ -1046,6 +1066,7 @@ class MainActivity : Activity() {
             card.poster.setImageDrawable(null)
             card.root.setOnFocusChangeListener(null)
             card.root.setOnClickListener(null)
+            card.root.setOnLongClickListener(null)
             card.root.setOnKeyListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
@@ -1109,6 +1130,10 @@ class MainActivity : Activity() {
                 selectedSubscription = subscription
                 renderSeriesGrid(subscription.series, subscription.title)
             }
+            card.root.setOnLongClickListener {
+                confirmDeleteSubscription(subscription)
+                true
+            }
             card.root.setOnKeyListener { _, keyCode, event ->
                 handleCardNavigationKey(bindingAdapterPosition, keyCode, event)
             }
@@ -1118,6 +1143,7 @@ class MainActivity : Activity() {
             card.poster.setImageDrawable(null)
             card.root.setOnFocusChangeListener(null)
             card.root.setOnClickListener(null)
+            card.root.setOnLongClickListener(null)
             card.root.setOnKeyListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
@@ -1184,6 +1210,10 @@ class MainActivity : Activity() {
             card.root.setOnClickListener {
                 startPlayback(item)
             }
+            card.root.setOnLongClickListener {
+                confirmDeleteVideo(item)
+                true
+            }
             card.root.setOnKeyListener { _, keyCode, event ->
                 if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
                 if (handleCardNavigationKey(bindingAdapterPosition, keyCode, event)) {
@@ -1205,6 +1235,7 @@ class MainActivity : Activity() {
             card.poster.setImageDrawable(null)
             card.root.setOnFocusChangeListener(null)
             card.root.setOnClickListener(null)
+            card.root.setOnLongClickListener(null)
             card.root.setOnKeyListener(null)
             card.root.scaleX = 1f
             card.root.scaleY = 1f
@@ -1238,6 +1269,81 @@ class MainActivity : Activity() {
         val meta: TextView,
         val duration: TextView,
     )
+
+    private fun confirmDeleteSeries(series: SeriesSummary) {
+        AlertDialog.Builder(this)
+            .setTitle("删除本地集合记录？")
+            .setMessage("将从电视本地缓存删除「${series.title}」的 ${series.items.size} 个视频记录。删除后会立即下载服务端数据库做增量对比，服务端仍存在的记录会自动补回。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除") { _, _ ->
+                deleteLocalItemsAndSync(series.items, "集合「${series.title}」")
+            }
+            .show()
+    }
+
+    private fun confirmDeleteSubscription(subscription: SubscriptionSummary) {
+        val items = subscription.series.flatMap { it.items }
+        AlertDialog.Builder(this)
+            .setTitle("删除本地来源记录？")
+            .setMessage("将从电视本地缓存删除「${subscription.title}」下 ${items.size} 个视频记录。删除后会立即下载服务端数据库做增量对比。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除") { _, _ ->
+                deleteLocalItemsAndSync(items, "来源「${subscription.title}」")
+            }
+            .show()
+    }
+
+    private fun confirmDeleteVideo(item: VideoItem) {
+        AlertDialog.Builder(this)
+            .setTitle("删除本地视频记录？")
+            .setMessage("将从电视本地缓存删除「${item.title}」。删除后会立即下载服务端数据库做增量对比，服务端仍存在的记录会自动补回。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除") { _, _ ->
+                deleteLocalItemsAndSync(listOf(item), "视频「${item.title}」")
+            }
+            .show()
+    }
+
+    private fun deleteLocalItemsAndSync(items: List<VideoItem>, label: String) {
+        val targets = items.distinctBy { it.syncIdentityKey() }
+        if (targets.isEmpty()) return
+        status.text = "正在删除本地记录..."
+        dataExecutor.execute {
+            val dbFile = File(cacheDir, "video_library.db")
+            val result = runCatching {
+                val deleted = deleteLocalVideoRecords(dbFile, targets)
+                if (deleted <= 0) {
+                    throw IllegalStateException("没有匹配到可删除的本地记录")
+                }
+                val dirtyAt = System.currentTimeMillis()
+                prefs.edit().putLong(PREF_LOCAL_DB_DIRTY_AT, dirtyAt).apply()
+                Log.i(TAG, "Local DB delete label=$label requested=${targets.size} deleted=$deleted dirtyAt=$dirtyAt")
+                val localItems = readVideoItems(dbFile)
+                writeStartupSnapshot(localItems)
+                buildVideoLibrary(localItems) to deleted
+            }
+            mainHandler.post {
+                result.onSuccess { (localLibrary, deleted) ->
+                    library = localLibrary
+                    currentSeries = currentSeries?.let { selected ->
+                        localLibrary.series.firstOrNull { it.key == selected.key }
+                    }
+                    selectedSubscription = selectedSubscription?.let { selected ->
+                        localLibrary.subscriptions.firstOrNull { it.key == selected.key }
+                    }
+                    renderCurrentView()
+                    status.text = "已删除 $deleted 条本地记录，正在同步服务端数据库..."
+                }.onFailure { error ->
+                    Log.e(TAG, "Local DB delete failed", error)
+                    status.text = "删除本地记录失败"
+                    Toast.makeText(this, error.message.orEmpty().ifBlank { "删除失败" }, Toast.LENGTH_SHORT).show()
+                }
+            }
+            if (result.isSuccess) {
+                refreshFromAList(background = true)
+            }
+        }
+    }
 
     private data class LandscapeCardView(
         val root: FrameLayout,
@@ -1423,6 +1529,110 @@ class MainActivity : Activity() {
                 else -> emptyList()
             }
         }
+    }
+
+    private fun deleteLocalVideoRecords(dbFile: File, items: List<VideoItem>): Int {
+        if (!dbFile.isFile || dbFile.length() <= 0L) return 0
+        val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+        return db.use {
+            val table = when {
+                it.hasTable("video_resources") -> "video_resources"
+                it.hasTable("videos") -> "videos"
+                else -> return 0
+            }
+            val columns = it.columnNames(table)
+            it.beginTransaction()
+            try {
+                var deleted = 0
+                items.forEach { item ->
+                    deleted += it.deleteVideoItem(table, columns, item)
+                }
+                it.setTransactionSuccessful()
+                deleted
+            } finally {
+                it.endTransaction()
+            }
+        }
+    }
+
+    private fun SQLiteDatabase.deleteVideoItem(
+        table: String,
+        columns: Set<String>,
+        item: VideoItem,
+    ): Int {
+        val idValue = item.id.trim()
+        if (idValue.isNotBlank()) {
+            listOf("id", "video_id").forEach { column ->
+                if (column in columns) {
+                    val deleted = delete(table, "\"$column\" = ?", arrayOf(idValue))
+                    if (deleted > 0) return deleted
+                }
+            }
+        }
+        val remotePath = item.remotePath.trim()
+        if (remotePath.isNotBlank()) {
+            VIDEO_PATH_COLUMNS.forEach { column ->
+                if (column in columns) {
+                    val deleted = delete(table, "\"$column\" = ?", arrayOf(remotePath))
+                    if (deleted > 0) return deleted
+                }
+            }
+        }
+        return 0
+    }
+
+    private fun diffVideoDatabases(oldItems: List<VideoItem>, newItems: List<VideoItem>): VideoDbDiff {
+        val oldByKey = oldItems.associateBy { it.syncIdentityKey() }
+        val newByKey = newItems.associateBy { it.syncIdentityKey() }
+        val addedItems = newByKey.filterKeys { it !in oldByKey }.values.toList()
+        val removedItems = oldByKey.filterKeys { it !in newByKey }.values.toList()
+        val updatedItems = newByKey.mapNotNull { (key, newItem) ->
+            val oldItem = oldByKey[key] ?: return@mapNotNull null
+            if (oldItem.syncSignature() != newItem.syncSignature()) newItem else null
+        }
+        val unchanged = newByKey.size - addedItems.size - updatedItems.size
+        return VideoDbDiff(
+            added = addedItems.size,
+            updated = updatedItems.size,
+            removed = removedItems.size,
+            unchanged = unchanged.coerceAtLeast(0),
+            changedItems = (addedItems + updatedItems + removedItems).distinctBy { it.syncIdentityKey() },
+        )
+    }
+
+    private fun clearCachesForChangedVideos(items: List<VideoItem>) {
+        if (items.isEmpty()) return
+        var posterCount = 0
+        var subtitleCount = 0
+        items.forEach { item ->
+            if (item.thumbnailUrl.isNotBlank()) {
+                if (cacheFile("posters", item.thumbnailUrl, item.thumbnailUrl.fileExtension().ifBlank { "img" }).delete()) {
+                    posterCount++
+                }
+            }
+            item.subtitleResources.forEach { resource ->
+                val extension = resource.format.ifBlank { resource.uri.fileExtension() }.ifBlank { "srt" }
+                if (cacheFile("subtitles", resource.uri, extension).delete()) {
+                    subtitleCount++
+                }
+            }
+        }
+        Log.i(TAG, "Invalidated changed resource caches videos=${items.size} posters=$posterCount subtitles=$subtitleCount")
+    }
+
+    private fun replaceFile(source: File, target: File) {
+        if (!source.isFile || source.length() <= 0L) throw IllegalStateException("downloaded DB missing")
+        target.parentFile?.mkdirs()
+        val backup = File(target.parentFile, target.name + ".bak")
+        if (backup.exists()) backup.delete()
+        if (target.exists() && !target.renameTo(backup)) {
+            throw IllegalStateException("metadata database backup failed")
+        }
+        if (!source.renameTo(target)) {
+            if (backup.exists()) backup.renameTo(target)
+            throw IllegalStateException("metadata database replace failed")
+        }
+        if (backup.exists()) backup.delete()
     }
 
     private fun readVideoResources(db: SQLiteDatabase, limit: Int?): List<VideoItem> {
@@ -2456,6 +2666,33 @@ class MainActivity : Activity() {
 
     private fun VideoItem.seriesKey(): String = "${groupKey}::${series.groupKey()}"
 
+    private fun VideoItem.syncIdentityKey(): String =
+        id.trim().takeIf { it.isNotBlank() }?.let { "id:$it" }
+            ?: remotePath.trim().takeIf { it.isNotBlank() }?.let { "path:$it" }
+            ?: canonicalPath.trim().takeIf { it.isNotBlank() }?.let { "canonical:$it" }
+            ?: "title:${sourceKind.trim()}:${sourceUrl.trim()}:${title.trim()}"
+
+    private fun VideoItem.syncSignature(): String =
+        listOf(
+            id,
+            title,
+            remotePath,
+            thumbnailUrl,
+            durationSeconds.toString(),
+            sourceLanguage,
+            sourceKind,
+            storageKind,
+            sourceUrl,
+            sourceTitle,
+            collectionId,
+            collectionTitle,
+            canonicalPath,
+            uploadDate,
+            updatedAt,
+            downloadedAt,
+            subtitleResourcesToJson(subtitleResources).toString(),
+        ).joinToString("\u001F")
+
     private fun episodeSortKey(title: String): Int =
         Regex("""(?i)(?:第\s*)?(\d{1,4})\s*(?:集|话|期|ep|episode)?""")
             .find(title)
@@ -2516,6 +2753,14 @@ class MainActivity : Activity() {
         val updatedAt: String,
         val downloadedAt: String,
         val subtitleResources: List<SubtitleResource>,
+    )
+
+    private data class VideoDbDiff(
+        val added: Int,
+        val updated: Int,
+        val removed: Int,
+        val unchanged: Int,
+        val changedItems: List<VideoItem>,
     )
 
     private data class PlaybackProgress(
@@ -2738,7 +2983,20 @@ class MainActivity : Activity() {
         private const val SOURCE_YOUTUBE_LABEL = "YouTube"
         private const val SOURCE_OTHER = "__other"
         private const val PREF_DB_CACHE_AT = "db_cache_at_ms"
+        private const val PREF_LOCAL_DB_DIRTY_AT = "local_db_dirty_at_ms"
+        private const val PREF_LOCAL_DB_SYNCED_AT = "local_db_synced_at_ms"
         private const val PREF_ALIST_TOKEN = "alist_token"
+        private val VIDEO_PATH_COLUMNS = listOf(
+            "relative_path",
+            "path",
+            "file_path",
+            "remote_path",
+            "alist_path",
+            "source_path",
+            "download_path",
+            "playable_video_url",
+            "video_url",
+        )
         private val VIDEO_RESOURCE_COLUMNS = arrayOf(
             "title",
             "name",
