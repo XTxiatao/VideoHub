@@ -725,6 +725,7 @@ class MainActivity : Activity() {
         updateTabs()
         when (selectedTab) {
             ContentTab.RECENT -> renderRecentGrid(requestContentFocus)
+            ContentTab.RECENT_UPDATES -> renderRecentUpdatesGrid(requestContentFocus)
             ContentTab.SERIES -> renderSeriesGrid(archiveSeries(), SOURCE_ARCHIVE_115_LABEL, requestContentFocus)
             ContentTab.SUBSCRIPTIONS -> {
                 selectedSubscription = null
@@ -768,6 +769,29 @@ class MainActivity : Activity() {
             }
             (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = EPISODE_GRID_COLUMNS
             episodeAdapter.submit(recent)
+        }
+        if (requestContentFocus) {
+            scheduleGridFocusAt(0, offset = 0)
+        }
+    }
+
+    private fun renderRecentUpdatesGrid(requestContentFocus: Boolean = true) {
+        messagePanel.visibility = View.GONE
+        posterGrid.visibility = View.VISIBLE
+        focusedItem = null
+        val updates = recentUpdatedItems()
+        status.text = if (updates.isEmpty()) libraryStatus() else "${updates.size} 个 24 小时内更新 · ${libraryStatus()}"
+        if (updates.isEmpty()) {
+            renderMessage("暂无最近更新", "24 小时内服务端更新的视频会显示在这里。")
+            if (requestContentFocus) focusSelectedTab()
+            return
+        }
+        updateGridContent {
+            if (posterGrid.adapter !== episodeAdapter) {
+                posterGrid.adapter = episodeAdapter
+            }
+            (posterGrid.layoutManager as? GridLayoutManager)?.spanCount = EPISODE_GRID_COLUMNS
+            episodeAdapter.submit(updates)
         }
         if (requestContentFocus) {
             scheduleGridFocusAt(0, offset = 0)
@@ -1419,6 +1443,20 @@ class MainActivity : Activity() {
                     .thenBy { it.first.title }
             )
             .map { it.first }
+
+    private fun recentUpdatedItems(): List<VideoItem> {
+        val cutoffMs = System.currentTimeMillis() - RECENT_UPDATE_WINDOW_MS
+        return library.items
+            .mapNotNull { item ->
+                val updatedAtMs = item.updatedAtEpochMs()
+                if (updatedAtMs >= cutoffMs) item to updatedAtMs else null
+            }
+            .sortedWith(
+                compareByDescending<Pair<VideoItem, Long>> { it.second }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.first.title.trim() }
+            )
+            .map { it.first }
+    }
 
     private fun libraryStatus(): String =
         "${library.subscriptions.size} 个来源 · ${library.series.size} 个集合 · ${library.items.size} 个视频"
@@ -2136,6 +2174,13 @@ class MainActivity : Activity() {
             .firstOrNull { it > 0L }
             ?: 0L
 
+    private fun VideoItem.updatedAtEpochMs(): Long =
+        listOf(updatedAt, downloadedAt, uploadDate)
+            .asSequence()
+            .map { timestampEpochMs(it) }
+            .firstOrNull { it > 0L }
+            ?: 0L
+
     private fun isOneOneFiveSourceUrl(sourceUrl: String): Boolean {
         val value = sourceUrl.trim()
         if (value.isBlank()) return false
@@ -2171,6 +2216,59 @@ class MainActivity : Activity() {
     private fun String.normalizedKeyPart(): String? {
         val normalized = trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
         return normalized.takeIf { it.isNotBlank() }
+    }
+
+    private fun timestampEpochMs(value: String): Long {
+        val trimmed = value.trim()
+        if (trimmed.isBlank()) return 0L
+        runCatching {
+            return java.time.Instant.parse(trimmed).toEpochMilli()
+        }
+        runCatching {
+            return java.time.OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
+        }
+        runCatching {
+            return java.time.LocalDateTime.parse(trimmed)
+                .atZone(java.time.ZoneId.systemDefault())
+                .toInstant()
+                .toEpochMilli()
+        }
+        runCatching {
+            return java.time.LocalDate.parse(trimmed)
+                .atStartOfDay(java.time.ZoneId.systemDefault())
+                .toInstant()
+                .toEpochMilli()
+        }
+        val digits = trimmed.filter { it.isDigit() }
+        return when {
+            digits.length >= 14 -> runCatching {
+                java.time.LocalDateTime.of(
+                    digits.substring(0, 4).toInt(),
+                    digits.substring(4, 6).toInt(),
+                    digits.substring(6, 8).toInt(),
+                    digits.substring(8, 10).toInt(),
+                    digits.substring(10, 12).toInt(),
+                    digits.substring(12, 14).toInt(),
+                ).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+            }.getOrDefault(0L)
+            digits.length >= 12 -> runCatching {
+                java.time.LocalDateTime.of(
+                    digits.substring(0, 4).toInt(),
+                    digits.substring(4, 6).toInt(),
+                    digits.substring(6, 8).toInt(),
+                    digits.substring(8, 10).toInt(),
+                    digits.substring(10, 12).toInt(),
+                ).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+            }.getOrDefault(0L)
+            digits.length >= 8 -> runCatching {
+                java.time.LocalDate.of(
+                    digits.substring(0, 4).toInt(),
+                    digits.substring(4, 6).toInt(),
+                    digits.substring(6, 8).toInt(),
+                ).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+            }.getOrDefault(0L)
+            else -> 0L
+        }
     }
 
     private fun timestampSortKey(value: String): Long {
@@ -2791,6 +2889,7 @@ class MainActivity : Activity() {
 
     private enum class ContentTab(val title: String) {
         RECENT("最近播放"),
+        RECENT_UPDATES("最近更新"),
         SERIES("剧集"),
         SUBSCRIPTIONS("订阅"),
     }
@@ -2962,6 +3061,7 @@ class MainActivity : Activity() {
         private const val TAG = "VideoHub"
         private const val UNCATEGORIZED_SERIES = "未归入剧集"
         private const val DB_CACHE_TTL_MS = 10L * 60 * 1000
+        private const val RECENT_UPDATE_WINDOW_MS = 24L * 60 * 60 * 1000
         private const val RESUME_THRESHOLD_MS = 30L * 1000
         private const val POSTER_GRID_COLUMNS = 3
         private const val EPISODE_GRID_COLUMNS = 3
