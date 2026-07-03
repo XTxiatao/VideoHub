@@ -239,7 +239,7 @@ class MainActivity : Activity() {
         }.apply {
             clipToPadding = false
             clipChildren = false
-            setPadding(dp(44), dp(28), dp(44), dp(30))
+            setPadding(0, dp(28), 0, dp(30))
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             isFocusable = false
             itemAnimator = null
@@ -1175,7 +1175,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply {
-                setMargins(dp(14), dp(12), dp(14), dp(22))
+                setMargins(dp(15), dp(12), dp(15), dp(22))
             }
         }
         val poster = ImageView(this).apply {
@@ -1284,7 +1284,7 @@ class MainActivity : Activity() {
             card.meta.text = collectionMeta(series)
             applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
-                (view as? FrameLayout)?.foreground = cardForeground()
+                (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 view.scaleY = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 if (hasFocus) {
@@ -1360,7 +1360,7 @@ class MainActivity : Activity() {
             card.meta.text = sourceGroupMeta(subscription)
             applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
-                (view as? FrameLayout)?.foreground = cardForeground()
+                (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 view.scaleY = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 if (hasFocus) {
@@ -1443,7 +1443,7 @@ class MainActivity : Activity() {
             card.progress.visibility = View.GONE
             applyCardFocusTargets(card.root, adapterPosition)
             card.root.setOnFocusChangeListener { view, hasFocus ->
-                (view as? FrameLayout)?.foreground = cardForeground()
+                (view as? FrameLayout)?.foreground = cardForeground(hasFocus)
                 view.scaleX = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 view.scaleY = if (hasFocus) CARD_FOCUSED_SCALE else 1f
                 if (hasFocus) {
@@ -3215,10 +3215,13 @@ class MainActivity : Activity() {
             if (focused) setStroke(dp(2), getColor(R.color.accent_green))
         }
 
-    private fun cardForeground(): Drawable =
+    private fun cardForeground(focused: Boolean = false): Drawable =
         GradientDrawable().apply {
             cornerRadius = dp(8).toFloat()
             setColor(Color.TRANSPARENT)
+            if (focused) {
+                setStroke(dp(3), getColor(R.color.accent_green))
+            }
         }
 
     private fun tabBackground(): GradientDrawable =
@@ -3726,7 +3729,7 @@ class MainActivity : Activity() {
         private const val EPISODE_GRID_COLUMNS = 3
         private const val TAB_REFRESH_HOLD_MS = 2_000L
         private const val TAB_ACTIVE_SCALE = 1.20f
-        private const val CARD_FOCUSED_SCALE = 1.20f
+        private const val CARD_FOCUSED_SCALE = 1.08f
         private const val VIEW_TYPE_SERIES = 1
         private const val VIEW_TYPE_EPISODE = 2
         private const val VIEW_TYPE_SUBSCRIPTION = 3
