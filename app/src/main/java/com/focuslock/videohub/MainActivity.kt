@@ -1094,9 +1094,8 @@ class MainActivity : Activity() {
 
     private inner class SeriesViewHolder(private val card: SeriesCardView) : RecyclerView.ViewHolder(card.root) {
         fun bind(series: SeriesSummary, adapterPosition: Int) {
-            card.poster.setImageDrawable(null)
             card.duration.visibility = View.GONE
-            loadPoster(series.posterUrl, card.poster, dp(600), dp(338))
+            loadPoster(series.posterUrl, series.posterCacheIdentity(), card.poster, dp(600), dp(338))
             card.title.text = series.title
             card.meta.text = collectionMeta(series)
             applyCardFocusTargets(card.root, adapterPosition)
@@ -1171,9 +1170,8 @@ class MainActivity : Activity() {
     private inner class SubscriptionViewHolder(private val card: SubscriptionCardView) :
         RecyclerView.ViewHolder(card.root) {
         fun bind(subscription: SubscriptionSummary, adapterPosition: Int) {
-            card.poster.setImageDrawable(null)
             card.duration.visibility = View.GONE
-            loadPoster(subscription.posterUrl, card.poster, dp(600), dp(338))
+            loadPoster(subscription.posterUrl, subscription.posterCacheIdentity(), card.poster, dp(600), dp(338))
             card.title.text = subscription.title
             card.meta.text = sourceGroupMeta(subscription)
             applyCardFocusTargets(card.root, adapterPosition)
@@ -1253,8 +1251,7 @@ class MainActivity : Activity() {
 
     private inner class EpisodeViewHolder(private val card: EpisodeCardView) : RecyclerView.ViewHolder(card.root) {
         fun bind(item: VideoItem, adapterPosition: Int) {
-            card.poster.setImageDrawable(null)
-            loadPoster(item.thumbnailUrl, card.poster, dp(600), dp(338))
+            loadPoster(item.thumbnailUrl, item.posterCacheIdentity(), card.poster, dp(600), dp(338))
             card.title.text = item.title
             card.meta.text = videoTileMeta(item)
             card.duration.text = formatVideoTileDuration(item.durationSeconds)
@@ -1679,14 +1676,8 @@ class MainActivity : Activity() {
 
     private fun clearCachesForChangedVideos(items: List<VideoItem>) {
         if (items.isEmpty()) return
-        var posterCount = 0
         var subtitleCount = 0
         items.forEach { item ->
-            if (item.thumbnailUrl.isNotBlank()) {
-                if (cacheFile("posters", item.thumbnailUrl, item.thumbnailUrl.fileExtension().ifBlank { "img" }).delete()) {
-                    posterCount++
-                }
-            }
             item.subtitleResources.forEach { resource ->
                 val extension = resource.format.ifBlank { resource.uri.fileExtension() }.ifBlank { "srt" }
                 if (cacheFile("subtitles", resource.uri, extension).delete()) {
@@ -1694,7 +1685,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        Log.i(TAG, "Invalidated changed resource caches videos=${items.size} posters=$posterCount subtitles=$subtitleCount")
+        Log.i(TAG, "Invalidated changed resource caches videos=${items.size} subtitles=$subtitleCount posters=kept")
     }
 
     private fun replaceFile(source: File, target: File) {
@@ -2771,37 +2762,36 @@ class MainActivity : Activity() {
     private fun firstJsonString(json: String): String? =
         jsonResources(json).firstOrNull()
 
-    private fun loadPoster(url: String, target: ImageView, reqWidth: Int = 0, reqHeight: Int = 0) {
-        target.tag = url
-        if (url.isBlank()) return
+    private fun loadPoster(url: String, cacheIdentity: String, target: ImageView, reqWidth: Int = 0, reqHeight: Int = 0) {
+        val identity = cacheIdentity.ifBlank { url }
+        val loadToken = "$identity\u001F$url"
+        val previousToken = target.tag as? String
+        target.tag = loadToken
+        if (url.isBlank()) {
+            target.setImageDrawable(null)
+            return
+        }
         posterTargets.add(target)
         val generation = posterLoadGeneration
 
-        val cacheKey = posterCacheKey(url, reqWidth, reqHeight)
+        val cacheKey = posterCacheKey(identity, url, reqWidth, reqHeight)
         val cachedBitmap = posterBitmapCache.get(cacheKey)
         if (cachedBitmap != null && !cachedBitmap.isRecycled) {
             target.setImageBitmap(cachedBitmap)
             return
         }
+        if (previousToken != loadToken) {
+            target.setImageDrawable(null)
+        }
 
-        val posterCache = cacheFile("posters", url, url.fileExtension().ifBlank { "img" })
+        val posterCache = stablePosterCacheFile(identity)
+        val legacyUrlCache = cacheFile("posters", url, url.fileExtension().ifBlank { "img" })
 
         resourceExecutor.execute {
-            val sourceFile = if (posterCache.isFile && posterCache.length() > 0L) {
-                posterCache
-            } else {
-                runCatching {
-                    val resolvedUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
-                        url
-                    } else {
-                        AListClient(AListConfig(), prefs).resolveResourceUrl(url)
-                    }
-                    if (resolvedUrl.isBlank()) null
-                    else {
-                        downloadUrlToFile(resolvedUrl, posterCache)
-                        posterCache
-                    }
-                }.getOrNull()
+            migrateLegacyPosterCache(legacyUrlCache, posterCache, url)
+            var sourceFile = posterCache.takeIf { it.isFile && it.length() > 0L }
+            if (sourceFile == null) {
+                sourceFile = legacyUrlCache.takeIf { it.isFile && it.length() > 0L }
             }
 
             if (sourceFile != null && sourceFile.isFile && sourceFile.length() > 0L) {
@@ -2809,8 +2799,23 @@ class MainActivity : Activity() {
                 if (bitmap != null && posterLoadGeneration == generation) {
                     posterBitmapCache.put(cacheKey, bitmap)
                     mainHandler.post {
-                        if (posterLoadGeneration == generation && target.tag == url) {
+                        if (posterLoadGeneration == generation && target.tag == loadToken) {
                             target.setImageBitmap(bitmap)
+                        }
+                    }
+                }
+            }
+
+            if (!posterSourceMatches(posterCache, url)) {
+                val downloaded = downloadPosterToCache(url, posterCache)
+                if (downloaded && posterLoadGeneration == generation) {
+                    val bitmap = decodePosterFile(posterCache, reqWidth, reqHeight)
+                    if (bitmap != null) {
+                        posterBitmapCache.put(cacheKey, bitmap)
+                        mainHandler.post {
+                            if (posterLoadGeneration == generation && target.tag == loadToken) {
+                                target.setImageBitmap(bitmap)
+                            }
                         }
                     }
                 }
@@ -2818,8 +2823,47 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun posterCacheKey(url: String, reqWidth: Int, reqHeight: Int): String =
-        "$url#${reqWidth}x$reqHeight"
+    private fun posterCacheKey(identity: String, url: String, reqWidth: Int, reqHeight: Int): String =
+        "$identity\u001F$url#${reqWidth}x$reqHeight"
+
+    private fun stablePosterCacheFile(identity: String): File =
+        cacheFile("posters", "poster:$identity", "img")
+
+    private fun posterSourceFile(posterFile: File): File =
+        File(posterFile.parentFile, posterFile.name + ".source")
+
+    private fun posterSourceMatches(posterFile: File, url: String): Boolean =
+        posterFile.isFile &&
+            posterFile.length() > 0L &&
+            runCatching { posterSourceFile(posterFile).takeIf { it.isFile }?.readText().orEmpty() }
+                .getOrDefault("") == url
+
+    private fun migrateLegacyPosterCache(legacyFile: File, stableFile: File, url: String) {
+        if (stableFile.isFile && stableFile.length() > 0L) return
+        if (!legacyFile.isFile || legacyFile.length() <= 0L) return
+        runCatching {
+            stableFile.parentFile?.mkdirs()
+            legacyFile.copyTo(stableFile, overwrite = false)
+            posterSourceFile(stableFile).writeText(url)
+        }.onFailure { error ->
+            Log.w(TAG, "Legacy poster cache migration failed", error)
+        }
+    }
+
+    private fun downloadPosterToCache(url: String, target: File): Boolean =
+        runCatching {
+            val resolvedUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
+                url
+            } else {
+                AListClient(AListConfig(), prefs).resolveResourceUrl(url)
+            }
+            if (resolvedUrl.isBlank()) return@runCatching false
+            downloadUrlToFile(resolvedUrl, target)
+            posterSourceFile(target).writeText(url)
+            true
+        }.onFailure { error ->
+            Log.w(TAG, "Poster cache download failed url=$url", error)
+        }.getOrDefault(false)
 
     private fun decodePosterFile(file: File, reqWidth: Int, reqHeight: Int): Bitmap? {
         if (!file.isFile || file.length() <= 0L) return null
@@ -3139,6 +3183,15 @@ class MainActivity : Activity() {
             ?: remotePath.trim().takeIf { it.isNotBlank() }?.let { "path:$it" }
             ?: canonicalPath.trim().takeIf { it.isNotBlank() }?.let { "canonical:$it" }
             ?: "title:${sourceKind.trim()}:${sourceUrl.trim()}:${title.trim()}"
+
+    private fun VideoItem.posterCacheIdentity(): String =
+        "video:${syncIdentityKey()}"
+
+    private fun SeriesSummary.posterCacheIdentity(): String =
+        "series:${key.ifBlank { title }}"
+
+    private fun SubscriptionSummary.posterCacheIdentity(): String =
+        "subscription:${key.ifBlank { title }}"
 
     private fun VideoItem.syncSignature(): String =
         listOf(
