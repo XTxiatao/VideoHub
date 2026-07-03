@@ -78,8 +78,6 @@ class MainActivity : Activity() {
     private val posterBitmapCache = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 8).toInt()) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
-    private val THUMB_WIDTH = 200
-    private val THUMB_HEIGHT = 113
 
     override fun onCreate(savedInstanceState: Bundle?) {
         appStartMs = System.currentTimeMillis()
@@ -641,8 +639,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            // Backfill thumbnails for existing posters that lack them (helps first-screen rendering)
-            dataExecutor.execute { backfillThumbnails() }
+            cleanupLegacyThumbnailCache()
             if (cacheFresh) {
                 return
             }
@@ -2780,30 +2777,16 @@ class MainActivity : Activity() {
         posterTargets.add(target)
         val generation = posterLoadGeneration
 
-        // Check in-memory bitmap cache first (instant)
-        val cachedBitmap = posterBitmapCache.get(url)
+        val cacheKey = posterCacheKey(url, reqWidth, reqHeight)
+        val cachedBitmap = posterBitmapCache.get(cacheKey)
         if (cachedBitmap != null && !cachedBitmap.isRecycled) {
             target.setImageBitmap(cachedBitmap)
             return
         }
 
         val posterCache = cacheFile("posters", url, url.fileExtension().ifBlank { "img" })
-        val thumbCache = thumbnailCacheFile(url)
 
         resourceExecutor.execute {
-            // Load thumbnail only — small file, quick decode, sufficient for card display
-            val thumbBitmap = decodeThumbnailFile(thumbCache)
-            if (thumbBitmap != null && posterLoadGeneration == generation) {
-                posterBitmapCache.put(url, thumbBitmap)
-                mainHandler.post {
-                    if (posterLoadGeneration == generation && target.tag == url) {
-                        target.setImageBitmap(thumbBitmap)
-                    }
-                }
-                return@execute
-            }
-
-            // No thumbnail yet — generate from existing poster or download poster first
             val sourceFile = if (posterCache.isFile && posterCache.length() > 0L) {
                 posterCache
             } else {
@@ -2822,17 +2805,12 @@ class MainActivity : Activity() {
             }
 
             if (sourceFile != null && sourceFile.isFile && sourceFile.length() > 0L) {
-                // Generate thumbnail from poster (if still needed)
-                if (!thumbCache.isFile || thumbCache.length() <= 0L) {
-                    generateAndSaveThumbnail(sourceFile, thumbCache)
-                }
-                // Load the newly generated thumbnail
-                val newThumb = decodeThumbnailFile(thumbCache)
-                if (newThumb != null && posterLoadGeneration == generation) {
-                    posterBitmapCache.put(url, newThumb)
+                val bitmap = decodePosterFile(sourceFile, reqWidth, reqHeight)
+                if (bitmap != null && posterLoadGeneration == generation) {
+                    posterBitmapCache.put(cacheKey, bitmap)
                     mainHandler.post {
                         if (posterLoadGeneration == generation && target.tag == url) {
-                            target.setImageBitmap(newThumb)
+                            target.setImageBitmap(bitmap)
                         }
                     }
                 }
@@ -2840,44 +2818,25 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun thumbnailCacheFile(url: String): File {
-        val safeExtension = url.fileExtension().ifBlank { "img" }
-            .lowercase().replace(Regex("[^a-z0-9]"), "").ifBlank { "bin" }
-        return File(File(cacheDir, "posters_thumb"), "${url.sha256()}.$safeExtension")
-    }
+    private fun posterCacheKey(url: String, reqWidth: Int, reqHeight: Int): String =
+        "$url#${reqWidth}x$reqHeight"
 
-    private fun generateAndSaveThumbnail(sourceFile: File, thumbFile: File) {
-        runCatching {
-            thumbFile.parentFile?.mkdirs()
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(sourceFile.absolutePath, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching
-            val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, THUMB_WIDTH, THUMB_HEIGHT)
-            val bitmap = BitmapFactory.decodeFile(sourceFile.absolutePath, BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }) ?: return@runCatching
-            // Scale to exact thumbnail dimensions
-            val scaled = Bitmap.createScaledBitmap(bitmap, THUMB_WIDTH, THUMB_HEIGHT, true)
-            if (scaled !== bitmap) bitmap.recycle()
-            val temp = File(thumbFile.parentFile, thumbFile.name + ".tmp")
-            temp.outputStream().use { out ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 75, out)
-            }
-            scaled.recycle()
-            if (thumbFile.exists()) thumbFile.delete()
-            if (!temp.renameTo(thumbFile)) Log.w(TAG, "Thumbnail rename failed")
-        }.onFailure { e ->
-            Log.w(TAG, "Failed to generate thumbnail for ${sourceFile.name}", e)
-        }
-    }
-
-    private fun decodeThumbnailFile(file: File): Bitmap? {
+    private fun decodePosterFile(file: File, reqWidth: Int, reqHeight: Int): Bitmap? {
         if (!file.isFile || file.length() <= 0L) return null
         return runCatching {
-            BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.RGB_565
-            })
+            if (reqWidth > 0 && reqHeight > 0) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
+                    inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, reqWidth, reqHeight)
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                })
+            } else {
+                BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                })
+            }
         }.getOrNull()
     }
 
@@ -2898,20 +2857,15 @@ class MainActivity : Activity() {
         posterBitmapCache.evictAll()
     }
 
-    // Generate low-res thumbnails for previously-cached posters that don't have one yet.
-    // Lets the first screen after install/upgrade benefit from instant thumbnails too.
-    private fun backfillThumbnails() {
-        runCatching {
-            val postersDir = File(cacheDir, "posters")
-            if (!postersDir.isDirectory) return@runCatching
-            postersDir.listFiles { file -> file.isFile && file.length() > 0L }?.forEach { poster ->
-                val url = poster.nameWithoutExtension
-                val thumbFile = File(File(cacheDir, "posters_thumb"), "$url.${poster.extension}")
-                if (!thumbFile.isFile || thumbFile.length() <= 0L) {
-                    generateAndSaveThumbnail(poster, thumbFile)
-                }
-            }
-        }.onFailure { e -> Log.w(TAG, "Thumbnail backfill failed", e) }
+    private fun cleanupLegacyThumbnailCache() {
+        if (prefs.getBoolean(PREF_LEGACY_THUMB_CACHE_CLEARED, false)) return
+        resourceExecutor.execute {
+            val deleted = runCatching {
+                File(cacheDir, "posters_thumb").deleteRecursively()
+            }.getOrDefault(false)
+            prefs.edit().putBoolean(PREF_LEGACY_THUMB_CACHE_CLEARED, true).apply()
+            if (deleted) Log.i(TAG, "Removed legacy thumbnail cache")
+        }
     }
 
     private fun cachedSubtitles(resources: List<SubtitleResource>): List<SubtitleFile> {
@@ -3501,6 +3455,7 @@ class MainActivity : Activity() {
         private const val PREF_DB_CACHE_AT = "db_cache_at_ms"
         private const val PREF_LOCAL_DB_DIRTY_AT = "local_db_dirty_at_ms"
         private const val PREF_LOCAL_DB_SYNCED_AT = "local_db_synced_at_ms"
+        private const val PREF_LEGACY_THUMB_CACHE_CLEARED = "legacy_thumb_cache_cleared"
         private const val PREF_ALIST_TOKEN = "alist_token"
         private val VIDEO_PATH_COLUMNS = listOf(
             "relative_path",
