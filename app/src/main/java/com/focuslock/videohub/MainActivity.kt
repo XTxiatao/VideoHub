@@ -313,6 +313,11 @@ class MainActivity : Activity() {
             }
             setOnFocusChangeListener { _, hasFocus ->
                 if (hasFocus) {
+                    if (focusMode == FocusMode.GRID) {
+                        updateTabs()
+                        restoreGridFocusAfterUnexpectedTabFocus()
+                        return@setOnFocusChangeListener
+                    }
                     beginFocusRequest(FocusMode.TABS)
                     updateTabs()
                     if (!suppressTabFocusSwitch && tab != selectedTab) {
@@ -457,6 +462,15 @@ class MainActivity : Activity() {
 
     private fun isFocusInTabs(): Boolean =
         currentFocus?.isDescendantOf(tabsRow) == true
+
+    private fun restoreGridFocusAfterUnexpectedTabFocus() {
+        if (!::posterGrid.isInitialized || posterGrid.visibility != View.VISIBLE) return
+        val version = focusRequestVersion
+        posterGrid.post {
+            if (!isCurrentFocusRequest(version, FocusMode.GRID)) return@post
+            focusFirstVisibleGridItem()
+        }
+    }
 
     private fun isFocusInContentArea(): Boolean {
         val focused = currentFocus ?: return false
