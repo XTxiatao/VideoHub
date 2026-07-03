@@ -2,12 +2,16 @@ package com.focuslock.videohub
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Drawable
@@ -15,6 +19,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
@@ -73,10 +78,27 @@ class MainActivity : Activity() {
     private var subscriptionScrollPosition: Int = 0
     private var lastRefreshMs: Long = 0L
     private var appStartMs: Long = 0L
+    @Volatile private var manualRefreshInProgress: Boolean = false
+    private var tabHoldView: RefreshTabView? = null
+    private var tabHoldTab: ContentTab? = null
+    private var tabHoldStartMs: Long = 0L
+    private var tabHoldConfirmed: Boolean = false
     private val posterTargets = Collections.newSetFromMap(WeakHashMap<ImageView, Boolean>())
     @Volatile private var posterLoadGeneration: Int = 0
     private val posterBitmapCache = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 8).toInt()) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
+    private val tabHoldCompleteRunnable = Runnable { confirmTabHoldRefresh() }
+    private val tabHoldProgressRunnable = object : Runnable {
+        override fun run() {
+            val view = tabHoldView ?: return
+            if (tabHoldConfirmed) return
+            val elapsed = SystemClock.uptimeMillis() - tabHoldStartMs
+            view.setRefreshProgress((elapsed.toFloat() / TAB_REFRESH_HOLD_MS).coerceIn(0f, 1f))
+            if (elapsed < TAB_REFRESH_HOLD_MS) {
+                mainHandler.postDelayed(this, 16L)
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -88,6 +110,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cancelTabHoldRefresh()
         releasePosterBitmaps()
         dataExecutor.shutdownNow()
         resourceExecutor.shutdownNow()
@@ -136,7 +159,7 @@ class MainActivity : Activity() {
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_REFRESH) {
-            loadVideoWall()
+            status.text = "长按当前标签 OK 2 秒刷新当前范围"
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
@@ -271,7 +294,7 @@ class MainActivity : Activity() {
     }
 
     private fun tabView(tab: ContentTab): TextView =
-        TextView(this).apply {
+        RefreshTabView(this).apply {
             id = View.generateViewId()
             tabViewIds[tab] = id
             text = tab.title
@@ -285,6 +308,9 @@ class MainActivity : Activity() {
                 switchToTab(tab, requestContentFocus = false)
                 focusTab(tab)
             }
+            setOnKeyListener { view, keyCode, event ->
+                handleTabRefreshKey(tab, view as RefreshTabView, keyCode, event)
+            }
             setOnFocusChangeListener { _, hasFocus ->
                 if (hasFocus) {
                     beginFocusRequest(FocusMode.TABS)
@@ -297,6 +323,72 @@ class MainActivity : Activity() {
                 }
             }
         }
+
+    private fun handleTabRefreshKey(
+        tab: ContentTab,
+        view: RefreshTabView,
+        keyCode: Int,
+        event: KeyEvent,
+    ): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_DPAD_CENTER && keyCode != KeyEvent.KEYCODE_ENTER) return false
+        return when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (event.repeatCount == 0) beginTabHoldRefresh(tab, view)
+                true
+            }
+            KeyEvent.ACTION_UP -> {
+                if (!tabHoldConfirmed) cancelTabHoldRefresh()
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun beginTabHoldRefresh(tab: ContentTab, view: RefreshTabView) {
+        if (manualRefreshInProgress) {
+            status.text = "正在刷新，稍后再试"
+            return
+        }
+        cancelTabHoldRefresh()
+        if (tab != selectedTab) {
+            switchToTab(tab, requestContentFocus = false)
+        }
+        tabHoldView = view
+        tabHoldTab = tab
+        tabHoldStartMs = SystemClock.uptimeMillis()
+        tabHoldConfirmed = false
+        view.setRefreshProgress(0f)
+        status.text = "继续按住 OK 刷新「${tab.title}」"
+        mainHandler.post(tabHoldProgressRunnable)
+        mainHandler.postDelayed(tabHoldCompleteRunnable, TAB_REFRESH_HOLD_MS)
+    }
+
+    private fun cancelTabHoldRefresh() {
+        mainHandler.removeCallbacks(tabHoldCompleteRunnable)
+        mainHandler.removeCallbacks(tabHoldProgressRunnable)
+        tabHoldView?.setRefreshProgress(null)
+        tabHoldView = null
+        tabHoldTab = null
+        tabHoldStartMs = 0L
+        tabHoldConfirmed = false
+    }
+
+    private fun confirmTabHoldRefresh() {
+        val tab = tabHoldTab ?: selectedTab
+        val view = tabHoldView
+        tabHoldConfirmed = true
+        view?.setRefreshProgress(1f)
+        mainHandler.postDelayed({
+            if (tabHoldView === view) {
+                view?.setRefreshProgress(null)
+                tabHoldView = null
+                tabHoldTab = null
+                tabHoldStartMs = 0L
+                tabHoldConfirmed = false
+            }
+        }, 160L)
+        refreshCurrentScope(tab)
+    }
 
     private fun switchToTab(tab: ContentTab, requestContentFocus: Boolean) {
         if (selectedTab == tab && currentSeries == null && selectedSubscription == null) {
@@ -589,18 +681,16 @@ class MainActivity : Activity() {
     }
 
     private fun loadVideoWall() {
-        val now = System.currentTimeMillis()
         val dbFile = File(cacheDir, "video_library.db")
         val hasCachedDb = dbFile.isFile && dbFile.length() > 0L
-        val localDbDirty = prefs.getLong(PREF_LOCAL_DB_DIRTY_AT, 0L) > prefs.getLong(PREF_LOCAL_DB_SYNCED_AT, 0L)
         val cachedAt = prefs.getLong(PREF_DB_CACHE_AT, 0L)
             .takeIf { it > 0L }
             ?: dbFile.lastModified().takeIf { it > 0L }
             ?: lastRefreshMs
-        val cacheFresh = hasCachedDb && !localDbDirty && cachedAt > 0L && now - cachedAt < DB_CACHE_TTL_MS
-        if (cacheFresh) lastRefreshMs = cachedAt
+        if (cachedAt > 0L) lastRefreshMs = cachedAt
 
-        // Fast path: open the cached DB immediately, show last known video wall, then refresh in background.
+        // Fast path: open the cached DB immediately and keep it stable. Refresh is manual
+        // via a 2-second OK hold on the active tab, matching the FocusLock-style model.
         if (hasCachedDb) {
             status.text = "正在加载缓存..."
             // renderStartupSnapshot() parses the snapshot on a background thread and posts
@@ -640,11 +730,6 @@ class MainActivity : Activity() {
                 }
             }
             cleanupLegacyThumbnailCache()
-            if (cacheFresh) {
-                return
-            }
-            // Background refresh; keep the cached wall visible.
-            dataExecutor.execute { refreshFromAList(background = true) }
             return
         }
 
@@ -707,6 +792,105 @@ class MainActivity : Activity() {
                     Log.w(TAG, "Background refresh failed, keeping cached wall", error)
                     status.text = "${libraryStatus()}（刷新失败，使用缓存）"
                 }
+            }
+        }
+    }
+
+    private fun refreshCurrentScope(tab: ContentTab) {
+        if (manualRefreshInProgress) {
+            status.text = "正在刷新，稍后再试"
+            return
+        }
+        val scope = currentRefreshScope(tab)
+        manualRefreshInProgress = true
+        status.text = "正在刷新${scope.label}..."
+        dataExecutor.execute {
+            val result = runCatching {
+                val client = AListClient(AListConfig(), prefs)
+                val dbFile = File(cacheDir, "video_library.db")
+                val downloadedDb = File(cacheDir, "video_library.db.manual.next")
+                client.downloadVideoDatabase(downloadedDb)
+                val oldItems = if (dbFile.isFile && dbFile.length() > 0L) readVideoItems(dbFile) else emptyList()
+                val newItems = readVideoItems(downloadedDb)
+                val oldScoped = oldItems.filter(scope.matches)
+                val newScoped = newItems.filter(scope.matches)
+                val diff = diffVideoDatabases(oldScoped, newScoped)
+                clearCachesForChangedVideos(diff.changedItems)
+                replaceFile(downloadedDb, dbFile)
+                val syncedAt = System.currentTimeMillis()
+                prefs.edit()
+                    .putLong(PREF_DB_CACHE_AT, syncedAt)
+                    .putLong(PREF_LOCAL_DB_SYNCED_AT, syncedAt)
+                    .apply()
+                lastRefreshMs = syncedAt
+                val items = readVideoItems(dbFile)
+                val lib = buildVideoLibrary(items)
+                writeStartupSnapshot(items)
+                writeStartupSnapshotV4(lib)
+                writeStartupSnapshotV5(lib)
+                Log.i(
+                    TAG,
+                    "Manual scope refresh label=${scope.label} added=${diff.added} updated=${diff.updated} removed=${diff.removed} unchanged=${diff.unchanged}",
+                )
+                ManualRefreshResult(scope.label, diff, lib)
+            }
+            mainHandler.post {
+                manualRefreshInProgress = false
+                result.onSuccess { refreshResult ->
+                    library = refreshResult.library
+                    currentSeries = currentSeries?.let { selected ->
+                        refreshResult.library.series.firstOrNull { it.key == selected.key }
+                    }
+                    selectedSubscription = selectedSubscription?.let { selected ->
+                        refreshResult.library.subscriptions.firstOrNull { it.key == selected.key }
+                    }
+                    renderCurrentView()
+                    status.text = buildString {
+                        append("已刷新")
+                        append(refreshResult.label)
+                        append("：新增 ")
+                        append(refreshResult.diff.added)
+                        append("，更新 ")
+                        append(refreshResult.diff.updated)
+                        append("，移除 ")
+                        append(refreshResult.diff.removed)
+                    }
+                }.onFailure { error ->
+                    Log.e(TAG, "Manual scope refresh failed label=${scope.label}", error)
+                    status.text = "刷新${scope.label}失败，继续使用缓存"
+                    Toast.makeText(this, error.message.orEmpty().ifBlank { "刷新失败" }, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun currentRefreshScope(tab: ContentTab): RefreshScope {
+        currentSeries?.let { series ->
+            val key = series.key
+            return RefreshScope("集合「${series.title}」") { item ->
+                item.seriesSummaryKey() == key
+            }
+        }
+        selectedSubscription?.let { subscription ->
+            val keys = subscription.series.map { it.key }.toSet()
+            return RefreshScope("来源「${subscription.title}」") { item ->
+                item.seriesSummaryKey() in keys
+            }
+        }
+        return when (tab) {
+            ContentTab.RECENT -> {
+                val keys = recentPlaybackItems().map { it.syncIdentityKey() }.toSet()
+                RefreshScope("最近播放") { item -> item.syncIdentityKey() in keys }
+            }
+            ContentTab.RECENT_UPDATES -> {
+                val cutoffMs = System.currentTimeMillis() - RECENT_UPDATE_WINDOW_MS
+                RefreshScope("最近更新") { item -> item.updatedAtEpochMs() >= cutoffMs }
+            }
+            ContentTab.SERIES -> RefreshScope(SOURCE_ARCHIVE_115_LABEL) { item ->
+                item.isArchiveVideo()
+            }
+            ContentTab.SUBSCRIPTIONS -> RefreshScope(SOURCE_YOUTUBE_LABEL) { item ->
+                item.isYouTubeSubscriptionVideo()
             }
         }
     }
@@ -3178,6 +3362,13 @@ class MainActivity : Activity() {
 
     private fun VideoItem.seriesKey(): String = "${groupKey}::${series.groupKey()}"
 
+    private fun VideoItem.seriesSummaryKey(): String =
+        when {
+            isArchiveVideo() -> "$SOURCE_ARCHIVE_115:${archiveCollectionKey()}"
+            isYouTubeSubscriptionVideo() -> "$SOURCE_YOUTUBE:${youtubeCollectionKey()}"
+            else -> "$SOURCE_OTHER:${seriesKey()}"
+        }
+
     private fun VideoItem.syncIdentityKey(): String =
         id.trim().takeIf { it.isNotBlank() }?.let { "id:$it" }
             ?: remotePath.trim().takeIf { it.isNotBlank() }?.let { "path:$it" }
@@ -3223,6 +3414,30 @@ class MainActivity : Activity() {
             ?: Int.MAX_VALUE
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private inner class RefreshTabView(context: Context) : TextView(context) {
+        private var refreshProgress: Float? = null
+        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = dp(3).toFloat()
+            color = getColor(R.color.accent_green)
+        }
+        private val arcBounds = RectF()
+
+        fun setRefreshProgress(progress: Float?) {
+            refreshProgress = progress?.coerceIn(0f, 1f)
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val progress = refreshProgress ?: return
+            val inset = dp(5).toFloat()
+            arcBounds.set(inset, inset, width - inset, height - inset)
+            canvas.drawArc(arcBounds, -90f, 360f * progress, false, arcPaint)
+        }
+    }
 
     private data class VideoLibrary(
         val items: List<VideoItem>,
@@ -3282,6 +3497,17 @@ class MainActivity : Activity() {
         val removed: Int,
         val unchanged: Int,
         val changedItems: List<VideoItem>,
+    )
+
+    private class RefreshScope(
+        val label: String,
+        val matches: (VideoItem) -> Boolean,
+    )
+
+    private data class ManualRefreshResult(
+        val label: String,
+        val diff: VideoDbDiff,
+        val library: VideoLibrary,
     )
 
     private data class PlaybackProgress(
@@ -3488,6 +3714,7 @@ class MainActivity : Activity() {
         private const val RESUME_THRESHOLD_MS = 30L * 1000
         private const val POSTER_GRID_COLUMNS = 3
         private const val EPISODE_GRID_COLUMNS = 3
+        private const val TAB_REFRESH_HOLD_MS = 2_000L
         private const val TAB_ACTIVE_SCALE = 1.20f
         private const val CARD_FOCUSED_SCALE = 1.20f
         private const val VIEW_TYPE_SERIES = 1
