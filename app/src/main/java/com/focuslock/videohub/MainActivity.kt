@@ -615,6 +615,7 @@ class MainActivity : Activity() {
                     val lib = buildVideoLibrary(items)
                     writeStartupSnapshot(items)
                     writeStartupSnapshotV4(lib)
+                    writeStartupSnapshotV5(lib)
                     lib
                 }
                 mainHandler.post {
@@ -680,6 +681,7 @@ class MainActivity : Activity() {
             val lib = buildVideoLibrary(items)
             writeStartupSnapshot(items)
             writeStartupSnapshotV4(lib)
+            writeStartupSnapshotV5(lib)
             lib
         }
         mainHandler.post {
@@ -859,27 +861,38 @@ class MainActivity : Activity() {
     private fun renderStartupSnapshot(): Boolean {
         // Try to load and render the startup snapshot off the main thread to avoid blocking UI.
         // Returns true if a snapshot file exists (rendering is deferred), false if none found.
+        val v5File = startupSnapshotV5File()
         val v4File = startupSnapshotV4File()
         val v3File = startupSnapshotFile()
+        val hasV5 = v5File.isFile && v5File.length() > 0L
         val hasV4 = v4File.isFile && v4File.length() > 0L
         val hasV3 = v3File.isFile && v3File.length() > 0L
-        if (!hasV4 && !hasV3) return false
+        if (!hasV5 && !hasV4 && !hasV3) return false
 
         dataExecutor.execute {
             val parseStart = System.currentTimeMillis()
-            // v4 snapshot is lightweight (cards only — no full VideoItem data) and parses in ~200ms.
-            // Fallback to v3 (full item list) if v4 is missing/corrupt.
-            val loadedLibrary = if (hasV4) {
+            // v5 snapshot contains all tab data (recent + recent updates + series + subscriptions)
+            // and parses fastest. Fallback to v4 (cards only) then v3 (full item list).
+            val loadedLibrary = if (hasV5) {
+                runCatching { readStartupSnapshotV5() }.getOrNull()
+            } else null
+
+            val v4Library = if (loadedLibrary == null && hasV4) {
                 runCatching { readStartupSnapshotV4() }.getOrNull()
             } else null
 
-            val library = loadedLibrary ?: if (hasV3) {
+            val library = loadedLibrary ?: v4Library ?: if (hasV3) {
                 val items = runCatching { readStartupSnapshot() }.getOrDefault(emptyList())
                 if (items.isNotEmpty()) buildVideoLibrary(items) else null
             } else null
 
             if (library != null) {
-                Log.i(TAG, "Snapshot parse: ${System.currentTimeMillis() - parseStart}ms (v4=${hasV4 && loadedLibrary != null})")
+                val which = when {
+                    loadedLibrary != null -> "v5"
+                    v4Library != null -> "v4"
+                    else -> "v3"
+                }
+                Log.i(TAG, "Snapshot parse: ${System.currentTimeMillis() - parseStart}ms ($which)")
                 mainHandler.post {
                     this.library = library
                     currentSeries = null
@@ -1831,6 +1844,13 @@ class MainActivity : Activity() {
 
     private fun startupSnapshotV4File(): File = File(cacheDir, "startup_wall_snapshot_v4.json")
 
+    private fun startupSnapshotV5File(): File = File(cacheDir, "startup_wall_snapshot_v5.json")
+
+    // v5 snapshot stores all tab data: recentItems + recentUpdateItems + series + subscriptions.
+    // Every tab can render instantly from this snapshot without waiting for the DB.
+    // recentItems/recentUpdateItems contain full VideoItem data (capped at 30 each).
+    // series/subscriptions use the same lightweight format as v4 (no full items in series).
+
     // v4 snapshot stores a lightweight version of VideoLibrary (series + subscriptions without items).
     // This is much smaller and faster to parse than the v3 snapshot which contains all VideoItem data.
     // The wall renders instantly with just card metadata (posterUrl, title, meta).
@@ -1940,6 +1960,142 @@ class MainActivity : Activity() {
         } else emptyList()
 
         return VideoLibrary(emptyList(), series, subscriptions)
+    }
+
+    private fun writeStartupSnapshotV5(lib: VideoLibrary) {
+        if (lib.series.isEmpty() && lib.subscriptions.isEmpty() && lib.items.isEmpty()) return
+        val file = startupSnapshotV5File()
+        file.parentFile?.mkdirs()
+        val temp = File(file.parentFile, file.name + ".tmp")
+
+        val root = JSONObject()
+
+        // Recent playback items (max 30) — full VideoItem data for instant rendering
+        val recentItems = lib.items
+            .map { it to progressFor(it) }
+            .filter { it.second.updatedAtMs > 0L }
+            .sortedByDescending { it.second.updatedAtMs }
+            .take(30)
+            .map { it.first }
+        root.put("recentItems", videoItemsToJsonArray(recentItems))
+
+        // Recent update items (max 30) — full VideoItem data for instant rendering
+        val cutoffMs = System.currentTimeMillis() - RECENT_UPDATE_WINDOW_MS
+        val recentUpdateItems = lib.items
+            .mapNotNull { item ->
+                val ms = item.updatedAtEpochMs()
+                if (ms >= cutoffMs) item to ms else null
+            }
+            .sortedByDescending { it.second }
+            .take(30)
+            .map { it.first }
+        root.put("recentUpdateItems", videoItemsToJsonArray(recentUpdateItems))
+
+        // Lightweight series (same as v4 — no items, just card metadata)
+        root.put("series", JSONArray().apply {
+            lib.series.forEach { s ->
+                put(JSONObject()
+                    .put("key", s.key)
+                    .put("title", s.title)
+                    .put("group", s.group)
+                    .put("posterUrl", s.posterUrl)
+                    .put("itemCount", s.items.size)
+                    .put("updatedLabel", s.updatedLabel)
+                    .put("sortKey", s.sortKey)
+                    .put("sourceKind", s.sourceKind))
+            }
+        })
+
+        // Lightweight subscriptions (same as v4 — series by index reference)
+        root.put("subscriptions", JSONArray().apply {
+            val seriesIndexMap = mutableMapOf<String, Int>()
+            lib.series.forEachIndexed { index, s -> seriesIndexMap[s.key] = index }
+            lib.subscriptions.forEach { sub ->
+                val seriesIndices = JSONArray()
+                sub.series.forEach { s ->
+                    seriesIndexMap[s.key]?.also { seriesIndices.put(it) }
+                }
+                put(JSONObject()
+                    .put("key", sub.key)
+                    .put("title", sub.title)
+                    .put("posterUrl", sub.posterUrl)
+                    .put("seriesIndices", seriesIndices)
+                    .put("videoCount", sub.videoCount)
+                    .put("updatedLabel", sub.updatedLabel)
+                    .put("sortKey", sub.sortKey))
+            }
+        })
+
+        temp.writeText(root.toString())
+        if (file.exists()) file.delete()
+        if (!temp.renameTo(file)) Log.w(TAG, "Startup snapshot v5 replace failed")
+    }
+
+    private fun readStartupSnapshotV5(): VideoLibrary {
+        val file = startupSnapshotV5File()
+        if (!file.isFile || file.length() <= 0L) return VideoLibrary(emptyList(), emptyList(), emptyList())
+        val root = JSONObject(file.readText())
+
+        // Parse recent items and recent update items (full VideoItem data)
+        val recentItems = parseVideoItemsFromJsonArray(root.optJSONArray("recentItems"))
+        val recentUpdateItems = parseVideoItemsFromJsonArray(root.optJSONArray("recentUpdateItems"))
+
+        // Merge into items list (deduplicated by remotePath)
+        val allItems = (recentItems + recentUpdateItems).distinctBy { it.remotePath }
+
+        // Parse series (same lightweight format as v4)
+        val seriesArray = root.optJSONArray("series")
+        val series = if (seriesArray != null) buildList {
+            for (index in 0 until seriesArray.length()) {
+                val obj = seriesArray.optJSONObject(index) ?: continue
+                val itemCount = obj.optInt("itemCount", 0)
+                val stubItems = List(itemCount) {
+                    VideoItem(title = "", meta = "", thumbnailUrl = "", remotePath = "",
+                        group = "", groupKey = "", series = "", episodeSort = 0,
+                        durationSeconds = 0, sourceLanguage = "", id = "",
+                        sourceKind = "", storageKind = "", sourceUrl = "", sourceTitle = "",
+                        collectionId = "", collectionTitle = "", canonicalPath = "",
+                        uploadDate = "", updatedAt = "", downloadedAt = "",
+                        subtitleResources = emptyList())
+                }
+                add(SeriesSummary(
+                    key = obj.optString("key"),
+                    title = obj.optString("title"),
+                    group = obj.optString("group"),
+                    posterUrl = obj.optString("posterUrl"),
+                    items = stubItems,
+                    updatedLabel = obj.optString("updatedLabel"),
+                    sortKey = obj.optLong("sortKey", 0L),
+                    sourceKind = obj.optString("sourceKind"),
+                ))
+            }
+        } else emptyList()
+
+        // Parse subscriptions (same lightweight format as v4)
+        val subsArray = root.optJSONArray("subscriptions")
+        val subscriptions = if (subsArray != null) buildList {
+            for (index in 0 until subsArray.length()) {
+                val obj = subsArray.optJSONObject(index) ?: continue
+                val seriesIndices = obj.optJSONArray("seriesIndices")
+                val subSeries = if (seriesIndices != null) buildList {
+                    for (i in 0 until seriesIndices.length()) {
+                        val idx = seriesIndices.optInt(i, -1)
+                        if (idx in series.indices) add(series[idx])
+                    }
+                } else emptyList()
+                add(SubscriptionSummary(
+                    key = obj.optString("key"),
+                    title = obj.optString("title"),
+                    posterUrl = obj.optString("posterUrl"),
+                    series = subSeries,
+                    videoCount = obj.optInt("videoCount", 0),
+                    updatedLabel = obj.optString("updatedLabel"),
+                    sortKey = obj.optLong("sortKey", 0L),
+                ))
+            }
+        } else emptyList()
+
+        return VideoLibrary(allItems, series, subscriptions)
     }
 
     private fun videoItemsToJsonArray(items: List<VideoItem>): JSONArray = JSONArray().apply {
@@ -2618,7 +2774,7 @@ class MainActivity : Activity() {
     private fun firstJsonString(json: String): String? =
         jsonResources(json).firstOrNull()
 
-    private fun loadPoster(url: String, target: ImageView, reqWidth: Int, reqHeight: Int) {
+    private fun loadPoster(url: String, target: ImageView, reqWidth: Int = 0, reqHeight: Int = 0) {
         target.tag = url
         if (url.isBlank()) return
         posterTargets.add(target)
@@ -2635,7 +2791,7 @@ class MainActivity : Activity() {
         val thumbCache = thumbnailCacheFile(url)
 
         resourceExecutor.execute {
-            // Phase 1: Load thumbnail (fast — small file, quick decode)
+            // Load thumbnail only — small file, quick decode, sufficient for card display
             val thumbBitmap = decodeThumbnailFile(thumbCache)
             if (thumbBitmap != null && posterLoadGeneration == generation) {
                 posterBitmapCache.put(url, thumbBitmap)
@@ -2644,32 +2800,39 @@ class MainActivity : Activity() {
                         target.setImageBitmap(thumbBitmap)
                     }
                 }
+                return@execute
             }
 
-            // Phase 2: Load full-resolution poster (or download if needed)
-            val bitmapFile = runCatching {
-                if (!posterCache.isFile || posterCache.length() <= 0L) {
+            // No thumbnail yet — generate from existing poster or download poster first
+            val sourceFile = if (posterCache.isFile && posterCache.length() > 0L) {
+                posterCache
+            } else {
+                runCatching {
                     val resolvedUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
                         url
                     } else {
                         AListClient(AListConfig(), prefs).resolveResourceUrl(url)
                     }
-                    if (resolvedUrl.isBlank()) return@runCatching null
-                    downloadUrlToFile(resolvedUrl, posterCache)
-                }
-                posterCache
-            }.getOrNull()
-            if (bitmapFile != null) {
-                // Backfill thumbnail from existing poster if missing
+                    if (resolvedUrl.isBlank()) null
+                    else {
+                        downloadUrlToFile(resolvedUrl, posterCache)
+                        posterCache
+                    }
+                }.getOrNull()
+            }
+
+            if (sourceFile != null && sourceFile.isFile && sourceFile.length() > 0L) {
+                // Generate thumbnail from poster (if still needed)
                 if (!thumbCache.isFile || thumbCache.length() <= 0L) {
-                    generateAndSaveThumbnail(bitmapFile, thumbCache)
+                    generateAndSaveThumbnail(sourceFile, thumbCache)
                 }
-                val bitmap = decodePosterFile(bitmapFile, reqWidth, reqHeight)
-                if (bitmap != null && posterLoadGeneration == generation) {
-                    posterBitmapCache.put(url, bitmap)
+                // Load the newly generated thumbnail
+                val newThumb = decodeThumbnailFile(thumbCache)
+                if (newThumb != null && posterLoadGeneration == generation) {
+                    posterBitmapCache.put(url, newThumb)
                     mainHandler.post {
                         if (posterLoadGeneration == generation && target.tag == url) {
-                            target.setImageBitmap(bitmap)
+                            target.setImageBitmap(newThumb)
                         }
                     }
                 }
@@ -2716,17 +2879,6 @@ class MainActivity : Activity() {
                 inPreferredConfig = Bitmap.Config.RGB_565
             })
         }.getOrNull()
-    }
-
-    private fun decodePosterFile(file: File, reqWidth: Int, reqHeight: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, reqWidth, reqHeight)
-            inPreferredConfig = Bitmap.Config.RGB_565
-        }
-        return BitmapFactory.decodeFile(file.absolutePath, options)
     }
 
     private fun calculateInSampleSize(width: Int, height: Int, reqWidth: Int, reqHeight: Int): Int {
