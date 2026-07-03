@@ -178,7 +178,7 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(getColor(R.color.surface_dark))
-            setPadding(dp(28), dp(18), dp(28), dp(18))
+            setPadding(dp(22), 0, dp(22), dp(18))
             clipChildren = false
             clipToPadding = false
         }
@@ -239,7 +239,7 @@ class MainActivity : Activity() {
         }.apply {
             clipToPadding = false
             clipChildren = false
-            setPadding(0, dp(28), 0, dp(30))
+            setPadding(0, 0, 0, dp(30))
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             isFocusable = false
             itemAnimator = null
@@ -1175,7 +1175,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply {
-                setMargins(dp(15), dp(12), dp(15), dp(22))
+                setMargins(dp(10), dp(8), dp(10), dp(15))
             }
         }
         val poster = ImageView(this).apply {
