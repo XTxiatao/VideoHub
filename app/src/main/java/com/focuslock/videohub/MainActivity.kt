@@ -3417,6 +3417,12 @@ class MainActivity : Activity() {
 
     private inner class RefreshTabView(context: Context) : TextView(context) {
         private var refreshProgress: Float? = null
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = dp(3).toFloat()
+            color = Color.argb(72, 255, 255, 255)
+        }
         private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
@@ -3433,8 +3439,12 @@ class MainActivity : Activity() {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val progress = refreshProgress ?: return
-            val inset = dp(5).toFloat()
-            arcBounds.set(inset, inset, width - inset, height - inset)
+            val outerDiameter = height.toFloat().coerceAtMost(width.toFloat())
+            val radius = ((outerDiameter - arcPaint.strokeWidth) / 2f).coerceAtLeast(0f)
+            val centerX = width / 2f
+            val centerY = height / 2f
+            arcBounds.set(centerX - radius, centerY - radius, centerX + radius, centerY + radius)
+            canvas.drawOval(arcBounds, trackPaint)
             canvas.drawArc(arcBounds, -90f, 360f * progress, false, arcPaint)
         }
     }
