@@ -6,9 +6,10 @@ with `CLAUDE.md`, `.cursorrules`, and the router debugging section of
 
 ## Project Identity
 
-VideoHub is the Android TV / Google TV video-wall client for the video services
-provided by FocusLock. It should behave as a large-screen FocusLock AList/video
-client, not as an independent scanner or media server.
+VideoHub owns both the Android TV / Google TV video-wall client and the Linux
+video service. The server provides video ingestion, catalog, AList/115 access,
+YouTube/yt-dlp downloads, subtitle generation, FFmpeg transcoding, and scheduled
+maintenance. FocusLock no longer contains a phone video module or video server.
 
 The package name is `com.focuslock.videohub`.
 
@@ -35,6 +36,9 @@ Google TV Streamer.
 
 ```bash
 ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk ./gradlew :app:assembleDebug
+
+# Linux video server (default port 8094)
+cd server && go test ./... && CGO_ENABLED=0 go build -o videohub-server .
 ```
 
 The debug APK is:
@@ -42,6 +46,19 @@ The debug APK is:
 ```text
 app/build/outputs/apk/debug/app-debug.apk
 ```
+
+Install or update the Linux service with:
+
+```bash
+sudo ./server/install_videohub_server.sh
+```
+
+The service is `videohub-server.service`, the installed binary is
+`/opt/videohub/bin/videohub-server`, and runtime data is stored in
+`server/runtime/`. The first install copies the active video database and
+configuration from `/home/tao/FocusLock/server/runtime` only when VideoHub has
+no database yet. Existing `FOCUSLOCK_*` media/AList environment names and the
+`/115/FocusLock/video` layout remain compatible during this migration.
 
 ## Install, Launch, And Screenshot
 
@@ -82,10 +99,13 @@ ssh -i ~/.ssh/id_ed25519_agent_remote root@192.168.8.1 'adb -s 192.168.8.109:555
 ## Development Rules
 
 - Optimize UI for TV remote navigation and visible focus states.
-- Prefer FocusLock-provided catalog, metadata, artwork, subtitles, and playback
-  URLs. Do not duplicate video bodies into this app.
+- Prefer the VideoHub server catalog, metadata, artwork, subtitles, and playback
+  URLs. Do not duplicate video bodies into the Android app or repository; media
+  bodies remain in 115/AList.
 - Keep build and debugging instructions synchronized across `AGENTS.md`,
   `CLAUDE.md`, `.cursorrules`, and `README.md`.
+- Any server or Android code change must finish with the affected build/tests
+  and a local git commit. Do not report completion with uncommitted changes.
 - When changing Android client code, build successfully and install the debug
   APK to the verified Google TV Streamer through the router workflow above
   before reporting completion. If a screenshot is requested, capture it after

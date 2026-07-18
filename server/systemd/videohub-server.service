@@ -1,0 +1,27 @@
+[Unit]
+Description=VideoHub video ingestion and catalog service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@REPO_ROOT@
+Environment=LANG=C.UTF-8
+Environment=LC_ALL=C.UTF-8
+Environment=TZ=Asia/Shanghai
+Environment=HOME=@SERVICE_HOME@
+Environment=VIDEOHUB_REPO_ROOT=@REPO_ROOT@
+Environment=VIDEOHUB_RUNTIME_DIR=@REPO_ROOT@/server/runtime
+EnvironmentFile=-/etc/focuslock/focuslockd.env
+Environment=PATH=@PATH_VALUE@
+ExecStart=@BIN_PATH@ --host @HOST@ --port @PORT@
+Restart=always
+RestartSec=5
+KillMode=mixed
+StandardOutput=append:@REPO_ROOT@/server/runtime/videohub-server.log
+StandardError=append:@REPO_ROOT@/server/runtime/videohub-server.log
+
+[Install]
+WantedBy=multi-user.target

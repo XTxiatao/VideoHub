@@ -3,9 +3,10 @@
 Keep this file in sync with AGENTS.md, CLAUDE.md, and the router debugging
 section of README.md.
 
-VideoHub is the Android TV / Google TV video-wall client for FocusLock video
-services. It should behave as a large-screen FocusLock AList/video client, not
-as an independent scanner or media server. Package name: com.focuslock.videohub.
+VideoHub owns the Android TV / Google TV video-wall client and the Linux video
+service. The server owns ingestion, catalog, AList/115, YouTube, subtitles,
+FFmpeg transcoding, and scheduled maintenance. FocusLock no longer owns a phone
+video module. Package name: com.focuslock.videohub.
 
 When a task mentions TV, Google TV, install, launch, screenshot, or ADB, assume
 the target is the Google TV Streamer at 192.168.8.109:5555 unless another target
@@ -22,6 +23,18 @@ The verified path is:
 Build:
 
 ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk ./gradlew :app:assembleDebug
+
+Linux server build:
+
+cd server && go test ./... && CGO_ENABLED=0 go build -o videohub-server .
+
+Linux server install:
+
+sudo ./server/install_videohub_server.sh
+
+The service is videohub-server.service on port 8094. Runtime data lives under
+server/runtime. Keep the existing FOCUSLOCK_* media/AList environment variables
+and /115/FocusLock/video layout compatible during the first migration.
 
 Install through router:
 
@@ -41,9 +54,12 @@ If the user expects a screenshot in the Android client chat, upload the full
 image as an Agent attachment. Do not rely on a local path or Markdown image
 link.
 
-Optimize UI for TV remote navigation and visible focus states. Prefer
-FocusLock-provided catalog, metadata, artwork, subtitles, and playback URLs.
-Do not duplicate video bodies into this app.
+Optimize UI for TV remote navigation and visible focus states. Prefer the
+VideoHub server catalog, metadata, artwork, subtitles, and playback URLs. Do
+not duplicate video bodies into the app or repository; keep them in 115/AList.
+
+Any server or Android code change must finish with the affected build/tests and
+a local git commit.
 
 When changing Android client code, build successfully and install the debug APK
 to the verified Google TV Streamer through the router workflow before reporting

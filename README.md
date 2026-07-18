@@ -1,14 +1,14 @@
 # VideoHub
 
-VideoHub is a standalone Android TV / Google TV client for the video download
-and playback capabilities provided by FocusLock.
+VideoHub contains the Android TV / Google TV video-wall client and the Linux
+video ingestion/catalog service previously hosted inside FocusLock.
 
 ## Project purpose
 
-VideoHub is the TV-wall client for FocusLock's video module. The app should
-focus on large-screen browsing, remote-control navigation, TV-friendly playback,
-and access to the video download/playback service capabilities already proven in
-FocusLock.
+The Android app focuses on large-screen browsing, remote-control navigation, and
+TV-friendly playback. The Linux service owns AList/115 catalog access, YouTube
+downloads, subtitle generation, FFmpeg transcoding, preMedia ingestion, and
+scheduled maintenance. FocusLock no longer exposes video APIs or phone video UI.
 
 The UI should be optimized for a 10-foot experience instead of copying the
 phone video screens directly. Video catalog browsing, download status, subtitle
@@ -24,12 +24,40 @@ Initial scope:
   support, and playback resume.
 - Separate package name from the phone app: `com.focuslock.videohub`.
 
-Planned integration points:
+Integration points:
 
-- Consume FocusLock video catalog and download metadata.
+- Consume the VideoHub video catalog and download metadata.
 - Reuse Media3/ExoPlayer playback behavior with TV-focused controls.
 - Support local cache playback and subtitle selection.
 - Add service settings for the FocusLock server URL.
+
+## Linux video server
+
+The server keeps the existing `/115/FocusLock/video` paths, SQLite schema, and
+`FOCUSLOCK_*` media/AList configuration names so the first migration does not
+invalidate deployed credentials or the TV client's current AList catalog.
+
+```bash
+cd server
+go test ./...
+python3 -m unittest generate_video_subtitle_test.py convert_115_subtitles_japanese_only_test.py
+CGO_ENABLED=0 go build -o videohub-server .
+cd ..
+sudo ./server/install_videohub_server.sh
+```
+
+Runtime details:
+
+- Service: `videohub-server.service`
+- Binary: `/opt/videohub/bin/videohub-server`
+- Default listener: `0.0.0.0:8094`
+- Runtime directory: `server/runtime/`
+- Legacy environment file: `/etc/focuslock/focuslockd.env`
+
+The installer copies active video metadata from
+`/home/tao/FocusLock/server/runtime` only when the VideoHub database does not
+exist. Video bodies remain in 115/AList and are not copied into the repository
+or Android application.
 
 ## Router-based TV debugging
 

@@ -8,3 +8,7 @@ app/build/
 *.apk
 *.aab
 *.keystore
+server/runtime/
+server/videohub-server
+server/video/
+**/__pycache__/
