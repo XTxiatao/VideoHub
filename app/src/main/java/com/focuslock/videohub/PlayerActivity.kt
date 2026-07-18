@@ -70,6 +70,7 @@ class PlayerActivity : Activity() {
     private lateinit var timeText: TextView
     private val controlsHandler = Handler(Looper.getMainLooper())
     private val resolverExecutor = Executors.newSingleThreadExecutor()
+    private lateinit var oneOneFiveAuth: OneOneFiveAuthDialogController
     private val hideControlsRunnable = Runnable { hideControls() }
     private val commitSeekRunnable = Runnable { commitPendingSeek(showControlsAfter = true) }
     private val timedStopRunnable = Runnable { stopPlaybackFromEndMode() }
@@ -87,6 +88,7 @@ class PlayerActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("videohub", MODE_PRIVATE)
+        oneOneFiveAuth = OneOneFiveAuthDialogController(this, resolverExecutor)
         currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         val initialUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
         remotePath = intent.getStringExtra(EXTRA_REMOTE_PATH).orEmpty()
@@ -307,6 +309,7 @@ class PlayerActivity : Activity() {
     override fun onDestroy() {
         saveProgress()
         controlsHandler.removeCallbacksAndMessages(null)
+        if (::oneOneFiveAuth.isInitialized) oneOneFiveAuth.dispose()
         resolverExecutor.shutdownNow()
         player?.release()
         player = null
@@ -1110,13 +1113,21 @@ class PlayerActivity : Activity() {
                     showControls()
                 }.onFailure { error ->
                     showLoading(false)
-                    Toast.makeText(
-                        this,
-                        error.message?.takeIf { it.isNotBlank() } ?: "无法获取播放地址",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    updateQueueButtons()
-                    if (finishOnFailure) finish()
+                    oneOneFiveAuth.handleAListFailure(
+                        error = error,
+                        retryAfterAuthorization = {
+                            prepareQueueItem(index, startPositionMs, finishOnFailure)
+                        },
+                        showOriginalFailure = { originalError ->
+                            Toast.makeText(
+                                this,
+                                originalError.message?.takeIf { it.isNotBlank() } ?: "无法获取播放地址",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            updateQueueButtons()
+                            if (finishOnFailure) finish()
+                        },
+                    )
                 }
             }
         }

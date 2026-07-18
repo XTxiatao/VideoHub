@@ -54,6 +54,26 @@ Runtime details:
 - Runtime directory: `server/runtime/`
 - Legacy environment file: `/etc/focuslock/focuslockd.env`
 
+### 115 Open automatic QR reauthorization
+
+If the TV cannot read AList metadata or resolve a playback URL, it asks the
+VideoHub server to probe `/115/FocusLock`. When the AList service and admin
+login are healthy but the 115 Open directory is unavailable, the TV opens a
+QR dialog automatically. Scan it with the 115 App and confirm on the phone;
+the server updates the `/115` storage, reloads AList, verifies a refreshed
+directory read, and the TV retries the original action.
+
+```text
+POST /api/alist/115/auth/start
+GET  /api/alist/115/auth/status?sessionId=<id>
+GET  /api/alist/115/auth/qr?sessionId=<id>&version=<version>
+```
+
+Only secret-free status and the QR image reach the TV. Device verifiers and
+AList/115 credentials remain in server memory or AList configuration. One
+active session is reused, and its QR image renews automatically after four
+minutes.
+
 The installer copies active video metadata from
 `/home/tao/FocusLock/server/runtime` only when the VideoHub database does not
 exist. Video bodies remain in 115/AList and are not copied into the repository

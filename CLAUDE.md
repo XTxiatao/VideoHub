@@ -60,6 +60,24 @@ configuration from `/home/tao/FocusLock/server/runtime` only when VideoHub has
 no database yet. Existing `FOCUSLOCK_*` media/AList environment names and the
 `/115/FocusLock/video` layout remain compatible during this migration.
 
+## 115 QR Reauthorization
+
+When the TV client's direct AList metadata or playback URL request fails, it
+asks the VideoHub server to distinguish an AList outage from an expired 115
+Open authorization. If AList is reachable but `/115/FocusLock` is not, the TV
+automatically displays a 115 App QR dialog, polls the server, and retries the
+original refresh or playback after the server verifies recovery.
+
+- `POST /api/alist/115/auth/start` — probe storage and create/reuse one QR session
+- `GET /api/alist/115/auth/status?sessionId=` — return the secret-free session state
+- `GET /api/alist/115/auth/qr?sessionId=&version=` — return the current PNG QR code
+
+The server alone owns the device verifier and 115/AList credentials. Never
+return or log the verifier, access token, refresh token, or AList admin token.
+The active QR renews automatically after four minutes. On scan confirmation,
+the server updates the matching `/115` `115 Open` storage, reloads AList, and
+must refresh-read `/115/FocusLock` before reporting success.
+
 ## Install, Launch, And Screenshot
 
 After a successful Android build, install through the router when the task asks

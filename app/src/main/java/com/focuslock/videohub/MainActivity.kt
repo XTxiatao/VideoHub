@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val dataExecutor = Executors.newSingleThreadExecutor()
     private val resourceExecutor = Executors.newFixedThreadPool(4)
+    private lateinit var oneOneFiveAuth: OneOneFiveAuthDialogController
     private lateinit var prefs: SharedPreferences
     private lateinit var posterGrid: RecyclerView
     private lateinit var messagePanel: LinearLayout
@@ -105,12 +106,14 @@ class MainActivity : Activity() {
         appStartMs = System.currentTimeMillis()
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("videohub", MODE_PRIVATE)
+        oneOneFiveAuth = OneOneFiveAuthDialogController(this, resourceExecutor)
         setContentView(createHomeView())
         loadVideoWall()
     }
 
     override fun onDestroy() {
         cancelTabHoldRefresh()
+        if (::oneOneFiveAuth.isInitialized) oneOneFiveAuth.dispose()
         releasePosterBitmaps()
         dataExecutor.shutdownNow()
         resourceExecutor.shutdownNow()
@@ -794,19 +797,31 @@ class MainActivity : Activity() {
                 }
                 Log.i(TAG, "Startup to fresh wall: ${System.currentTimeMillis() - appStartMs}ms")
             }.onFailure { error ->
-                if (!background) {
-                    Log.e(TAG, "Failed to load video wall", error)
-                    status.text = "AList 连接失败"
-                    renderMessage("无法加载视频墙", error.message.orEmpty())
-                } else if (library.items.isEmpty()) {
-                    Log.e(TAG, "Background refresh failed and no cache", error)
-                    status.text = "AList 连接失败"
-                    renderMessage("无法加载视频墙", error.message.orEmpty())
-                } else {
-                    Log.w(TAG, "Background refresh failed, keeping cached wall", error)
-                    status.text = "${libraryStatus()}（刷新失败，使用缓存）"
-                }
+                oneOneFiveAuth.handleAListFailure(
+                    error = error,
+                    retryAfterAuthorization = {
+                        dataExecutor.execute { refreshFromAList(background) }
+                    },
+                    showOriginalFailure = { originalError ->
+                        showVideoWallRefreshFailure(originalError, background)
+                    },
+                )
             }
+        }
+    }
+
+    private fun showVideoWallRefreshFailure(error: Throwable, background: Boolean) {
+        if (!background) {
+            Log.e(TAG, "Failed to load video wall", error)
+            status.text = "AList 连接失败"
+            renderMessage("无法加载视频墙", error.message.orEmpty())
+        } else if (library.items.isEmpty()) {
+            Log.e(TAG, "Background refresh failed and no cache", error)
+            status.text = "AList 连接失败"
+            renderMessage("无法加载视频墙", error.message.orEmpty())
+        } else {
+            Log.w(TAG, "Background refresh failed, keeping cached wall", error)
+            status.text = "${libraryStatus()}（刷新失败，使用缓存）"
         }
     }
 
@@ -849,8 +864,8 @@ class MainActivity : Activity() {
                 ManualRefreshResult(scope.label, diff, lib)
             }
             mainHandler.post {
-                manualRefreshInProgress = false
                 result.onSuccess { refreshResult ->
+                    manualRefreshInProgress = false
                     library = refreshResult.library
                     currentSeries = currentSeries?.let { selected ->
                         refreshResult.library.series.firstOrNull { it.key == selected.key }
@@ -870,9 +885,19 @@ class MainActivity : Activity() {
                         append(refreshResult.diff.removed)
                     }
                 }.onFailure { error ->
-                    Log.e(TAG, "Manual scope refresh failed label=${scope.label}", error)
-                    status.text = "刷新${scope.label}失败，继续使用缓存"
-                    Toast.makeText(this, error.message.orEmpty().ifBlank { "刷新失败" }, Toast.LENGTH_SHORT).show()
+                    oneOneFiveAuth.handleAListFailure(
+                        error = error,
+                        retryAfterAuthorization = {
+                            manualRefreshInProgress = false
+                            refreshCurrentScope(tab)
+                        },
+                        showOriginalFailure = { originalError ->
+                            manualRefreshInProgress = false
+                            Log.e(TAG, "Manual scope refresh failed label=${scope.label}", originalError)
+                            status.text = "刷新${scope.label}失败，继续使用缓存"
+                            Toast.makeText(this, originalError.message.orEmpty().ifBlank { "刷新失败" }, Toast.LENGTH_SHORT).show()
+                        },
+                    )
                 }
             }
         }

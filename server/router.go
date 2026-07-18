@@ -19,6 +19,12 @@ func router(w http.ResponseWriter, r *http.Request) {
 		case "/api/health":
 			handleHealth(w, r)
 			return
+		case "/api/alist/115/auth/status":
+			handleOneOneFiveAuthStatus(w, r)
+			return
+		case "/api/alist/115/auth/qr":
+			handleOneOneFiveAuthQRCode(w, r)
+			return
 		case "/api/videos":
 			handleVideoList(w, r)
 			return
@@ -48,6 +54,8 @@ func router(w http.ResponseWriter, r *http.Request) {
 	// POST routes
 	if r.Method == "POST" {
 		switch path {
+		case "/api/alist/115/auth/start":
+			handleOneOneFiveAuthStart(w, r)
 		case "/api/videos/download":
 			handleVideoDownloadRequest(w, r)
 		case "/api/videos/sync":

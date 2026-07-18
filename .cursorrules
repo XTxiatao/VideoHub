@@ -36,6 +36,16 @@ The service is videohub-server.service on port 8094. Runtime data lives under
 server/runtime. Keep the existing FOCUSLOCK_* media/AList environment variables
 and /115/FocusLock/video layout compatible during the first migration.
 
+When a direct TV AList request fails, the VideoHub server probes
+/115/FocusLock. If AList is reachable but the 115 Open authorization is
+invalid, the TV automatically shows a 115 App QR dialog and retries the failed
+refresh or playback after verified recovery. The endpoints are POST
+/api/alist/115/auth/start, GET /api/alist/115/auth/status?sessionId=, and GET
+/api/alist/115/auth/qr?sessionId=&version=. Keep every verifier and AList/115
+token server-side and out of logs and API responses. QR sessions renew after
+four minutes and success requires an AList reload plus a refreshed directory
+read.
+
 Install through router:
 
 scp -i ~/.ssh/id_ed25519_agent_remote app/build/outputs/apk/debug/app-debug.apk root@192.168.8.1:/tmp/videohub-debug.apk

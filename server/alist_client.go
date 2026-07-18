@@ -472,31 +472,45 @@ func uncacheAListRawURL(remotePaths ...string) {
 }
 
 func alistPostJSON(ctx context.Context, apiPath string, payload any, out any) error {
+	return alistRequestJSON(ctx, http.MethodPost, apiPath, payload, out)
+}
+
+func alistRequestJSON(ctx context.Context, method string, apiPath string, payload any, out any) error {
 	token, err := alistToken(ctx)
 	if err != nil {
 		return err
 	}
-	if err := alistPostJSONWithToken(ctx, apiPath, payload, token, out); err != nil {
+	if err := alistRequestJSONWithToken(ctx, method, apiPath, payload, token, out); err != nil {
 		invalidateAListToken(token)
 		token, tokenErr := alistToken(ctx)
 		if tokenErr != nil {
 			return err
 		}
-		return alistPostJSONWithToken(ctx, apiPath, payload, token, out)
+		return alistRequestJSONWithToken(ctx, method, apiPath, payload, token, out)
 	}
 	return nil
 }
 
 func alistPostJSONWithToken(ctx context.Context, apiPath string, payload any, token string, out any) error {
-	body, err := json.Marshal(payload)
+	return alistRequestJSONWithToken(ctx, http.MethodPost, apiPath, payload, token, out)
+}
+
+func alistRequestJSONWithToken(ctx context.Context, method string, apiPath string, payload any, token string, out any) error {
+	var requestBody io.Reader
+	if payload != nil {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		requestBody = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, alistBaseURL()+apiPath, requestBody)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, alistBaseURL()+apiPath, bytes.NewReader(body))
-	if err != nil {
-		return err
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Content-Type", "application/json")
 	if strings.TrimSpace(token) != "" {
 		req.Header.Set("Authorization", token)
 	}
@@ -526,6 +540,189 @@ func alistPostJSONWithToken(ctx context.Context, apiPath string, payload any, to
 		return fmt.Errorf("%w: %s", errAListUnauthorized, strings.TrimSpace(envelope.Message))
 	}
 	return json.Unmarshal(responseBody, out)
+}
+
+type alistStorageRecord struct {
+	ID              int    `json:"id"`
+	MountPath       string `json:"mount_path"`
+	Order           int    `json:"order"`
+	Driver          string `json:"driver"`
+	CacheExpiration int    `json:"cache_expiration"`
+	Addition        string `json:"addition"`
+	Remark          string `json:"remark"`
+	Disabled        bool   `json:"disabled"`
+	DisableIndex    bool   `json:"disable_index"`
+	EnableSign      bool   `json:"enable_sign"`
+	OrderBy         string `json:"order_by"`
+	OrderDirection  string `json:"order_direction"`
+	ExtractFolder   string `json:"extract_folder"`
+	WebProxy        bool   `json:"web_proxy"`
+	WebDAVPolicy    string `json:"webdav_policy"`
+	ProxyRange      bool   `json:"proxy_range"`
+	DownProxyURL    string `json:"down_proxy_url"`
+	DownProxySign   bool   `json:"down_proxy_sign"`
+}
+
+func probeOneOneFiveAList(ctx context.Context) (bool, error) {
+	var response struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	err := alistPostJSON(ctx, "/api/fs/list", map[string]any{
+		"path":     alistRootPath(),
+		"page":     1,
+		"per_page": 1,
+		"refresh":  true,
+	}, &response)
+	if err != nil {
+		return false, err
+	}
+	if response.Code != http.StatusOK {
+		if isOneOneFiveAuthorizationFailure(response.Message) {
+			log.Printf("[ALIST][115_AUTH] storage probe requires authorization code=%d message=%s", response.Code, summarizeText(response.Message, 300))
+			return false, nil
+		}
+		return false, fmt.Errorf("AList 115 storage probe code=%d message=%s", response.Code, response.Message)
+	}
+	return true, nil
+}
+
+func isOneOneFiveAuthorizationFailure(message string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(message))
+	markers := []string{
+		"401401",
+		"no auth",
+		"unauthor",
+		"refresh token",
+		"refresh 115 token",
+		"refresh_token",
+		"access token",
+		"access_token",
+		"token expired",
+		"invalid token",
+	}
+	for _, marker := range markers {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func updateOneOneFiveAListCredentials(ctx context.Context, refreshToken string, accessToken string) error {
+	refreshToken = strings.TrimSpace(refreshToken)
+	accessToken = strings.TrimSpace(accessToken)
+	if refreshToken == "" {
+		return fmt.Errorf("115 refresh token is empty")
+	}
+	var listResponse struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			Content []alistStorageRecord `json:"content"`
+		} `json:"data"`
+	}
+	if err := alistRequestJSON(ctx, http.MethodGet, "/api/admin/storage/list", nil, &listResponse); err != nil {
+		return fmt.Errorf("list AList storage: %w", err)
+	}
+	if listResponse.Code != http.StatusOK {
+		return fmt.Errorf("list AList storage code=%d message=%s", listResponse.Code, listResponse.Message)
+	}
+	storage, ok := selectOneOneFiveAListStorage(listResponse.Data.Content)
+	if !ok {
+		return fmt.Errorf("AList 115 Open storage not found")
+	}
+	addition := map[string]any{}
+	if err := json.Unmarshal([]byte(storage.Addition), &addition); err != nil {
+		return fmt.Errorf("decode AList 115 storage addition: %w", err)
+	}
+	addition["refresh_token"] = refreshToken
+	if accessToken != "" {
+		addition["AccessToken"] = accessToken
+	}
+	additionJSON, err := json.Marshal(addition)
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"id":               storage.ID,
+		"mount_path":       storage.MountPath,
+		"order":            storage.Order,
+		"driver":           storage.Driver,
+		"cache_expiration": storage.CacheExpiration,
+		"addition":         string(additionJSON),
+		"remark":           storage.Remark,
+		"disabled":         storage.Disabled,
+		"disable_index":    storage.DisableIndex,
+		"enable_sign":      storage.EnableSign,
+		"order_by":         storage.OrderBy,
+		"order_direction":  storage.OrderDirection,
+		"extract_folder":   storage.ExtractFolder,
+		"web_proxy":        storage.WebProxy,
+		"webdav_policy":    storage.WebDAVPolicy,
+		"proxy_range":      storage.ProxyRange,
+		"down_proxy_url":   storage.DownProxyURL,
+		"down_proxy_sign":  storage.DownProxySign,
+	}
+	var updateResponse struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := alistPostJSON(ctx, "/api/admin/storage/update", payload, &updateResponse); err != nil {
+		return fmt.Errorf("update AList 115 storage: %w", err)
+	}
+	if updateResponse.Code != http.StatusOK {
+		return fmt.Errorf("update AList 115 storage code=%d message=%s", updateResponse.Code, updateResponse.Message)
+	}
+	var loadResponse struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := alistPostJSON(ctx, "/api/admin/storage/load_all", map[string]any{}, &loadResponse); err != nil {
+		return fmt.Errorf("reload AList storage: %w", err)
+	}
+	if loadResponse.Code != http.StatusOK {
+		return fmt.Errorf("reload AList storage code=%d message=%s", loadResponse.Code, loadResponse.Message)
+	}
+	for attempt, delay := range []time.Duration{0, 500 * time.Millisecond, time.Second, 2 * time.Second, 3 * time.Second} {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		healthy, probeErr := probeOneOneFiveAList(ctx)
+		if probeErr == nil && healthy {
+			log.Printf("[ALIST][115_AUTH] credential update verified storage=%d mount=%s attempt=%d", storage.ID, storage.MountPath, attempt+1)
+			return nil
+		}
+		if probeErr != nil {
+			log.Printf("[ALIST][115_AUTH] post-update verification failed storage=%d attempt=%d err=%v", storage.ID, attempt+1, probeErr)
+		}
+	}
+	return fmt.Errorf("AList 115 directory verification failed after credential update")
+}
+
+func selectOneOneFiveAListStorage(storages []alistStorageRecord) (alistStorageRecord, bool) {
+	rootParts := strings.Split(strings.Trim(alistRootPath(), "/"), "/")
+	mountPath := ""
+	if len(rootParts) > 0 && strings.TrimSpace(rootParts[0]) != "" {
+		mountPath = "/" + rootParts[0]
+	}
+	for _, storage := range storages {
+		if strings.EqualFold(strings.TrimSpace(storage.Driver), "115 Open") && strings.TrimRight(strings.TrimSpace(storage.MountPath), "/") == mountPath {
+			return storage, true
+		}
+	}
+	for _, storage := range storages {
+		if strings.EqualFold(strings.TrimSpace(storage.Driver), "115 Open") {
+			return storage, true
+		}
+	}
+	return alistStorageRecord{}, false
 }
 
 func invalidateAListToken(token string) {
