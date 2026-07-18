@@ -313,7 +313,7 @@ func autoRepairVideoProcessingJob(ctx context.Context, job videoProcessingJob, s
 	if data, err := json.MarshalIndent(payload, "", "  "); err == nil {
 		_ = os.WriteFile(filepath.Join(diagnosticDir, "context.json"), data, 0o644)
 	}
-	if output, err := exec.CommandContext(ctx, "journalctl", "-u", "focuslockd.service", "-n", "260", "--no-pager").CombinedOutput(); err == nil {
+	if output, err := exec.CommandContext(ctx, "journalctl", "-u", "videohub-server.service", "-n", "260", "--no-pager").CombinedOutput(); err == nil {
 		_ = os.WriteFile(filepath.Join(diagnosticDir, "journal.log"), output, 0o644)
 	}
 	prompt := buildVideoJobAutoRepairPrompt(diagnosticDir, job, stage, errorClass, errorMessage)

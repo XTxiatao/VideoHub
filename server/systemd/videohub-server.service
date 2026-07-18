@@ -20,8 +20,8 @@ ExecStart=@BIN_PATH@ --host @HOST@ --port @PORT@
 Restart=always
 RestartSec=5
 KillMode=mixed
-StandardOutput=append:@REPO_ROOT@/server/runtime/videohub-server.log
-StandardError=append:@REPO_ROOT@/server/runtime/videohub-server.log
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

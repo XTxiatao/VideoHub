@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-DEFAULT_REPO_ROOT = Path(os.environ.get("FOCUSLOCK_REPO_ROOT", "/home/tao/FocusLock"))
+DEFAULT_REPO_ROOT = Path(os.environ.get("VIDEOHUB_REPO_ROOT", "/home/tao/VideoHub"))
 DEFAULT_DB = DEFAULT_REPO_ROOT / "server/runtime/video_library.db"
 DEFAULT_ALIST_BASE = os.environ.get("FOCUSLOCK_ALIST_BASE_URL", "http://127.0.0.1:5244")
 DEFAULT_ALIST_ROOT = os.environ.get("FOCUSLOCK_ALIST_FOCUSLOCK_ROOT", "/115/FocusLock")
